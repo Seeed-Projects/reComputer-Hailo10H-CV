@@ -51,6 +51,7 @@ on:
           - yolov11m
           - yolov11l
           - yolov11x
+          - yolov12n
           - centernet_resnet_v1_18_postprocess
           - centernet_resnet_v1_50_postprocess
           - yolov5n_seg
@@ -220,6 +221,9 @@ jobs:
           - model: yolov11x
             image: yolov11x
             description: YOLOv11x COCO object detection
+          - model: yolov12n
+            image: yolov12n
+            description: YOLOv12n COCO object detection
           - model: centernet_resnet_v1_18_postprocess
             image: centernet_resnet_v1_18_postprocess
             description: CenterNet (resnet_v1_18) COCO object detection
