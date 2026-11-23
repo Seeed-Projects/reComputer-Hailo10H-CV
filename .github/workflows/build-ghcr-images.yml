@@ -90,6 +90,7 @@ on:
           - yolov7_tiny
           - yolov7e6
           - yolov7x
+          - stark_lightning_repvgg_a0
           - depth_anything_vits
           - depth_anything_v2_vits
           - scdepthv3
@@ -338,6 +339,9 @@ jobs:
           - model: yolov7x
             image: yolov7x
             description: YOLOv7x COCO object detection
+          - model: stark_lightning_repvgg_a0
+            image: stark_lightning_repvgg_a0
+            description: STARK-Lightning single-object tracking
           - model: depth_anything_vits
             image: depth_anything_vits
             description: Depth-Anything-ViTS relative depth estimation
