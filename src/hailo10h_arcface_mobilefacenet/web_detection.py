@@ -1,4 +1,4 @@
-﻿import os
+import os
 import sys
 import cv2
 import argparse
@@ -14,7 +14,6 @@ import shutil
 from typing import Optional, List
 
 from py_utils.coco_utils import COCO_test_helper
-import sys; sys.path.insert(0, os.path.dirname(__file__))
 
 stop_event = threading.Event()
 
@@ -27,66 +26,19 @@ except ImportError as e:
 
 OBJ_THRESH = 0.25
 NMS_THRESH = 0.45
-IMG_SIZE = (112, 112)  # (width, height) must match the .hef input shape
-
-DEFAULT_CLASSES = (
-    "road", "sidewalk", "building", "wall", "fence", "pole",
-    "traffic_light", "traffic_sign", "vegetation", "terrain", "sky",
-    "person", "rider", "car", "truck", "bus", "train",
-    "motorcycle", "bicycle"
-)
-
-# Cityscapes trainId palette in BGR order because OpenCV images are BGR.
-CITYSCAPES_PALETTE = np.array([
-    [128, 64, 128],   # road
-    [232, 35, 244],   # sidewalk
-    [70, 70, 70],     # building
-    [156, 102, 102],  # wall
-    [153, 153, 190],  # fence
-    [153, 153, 153],  # pole
-    [30, 170, 250],   # traffic light
-    [0, 220, 220],    # traffic sign
-    [35, 142, 107],   # vegetation
-    [152, 251, 152],  # terrain
-    [180, 130, 70],   # sky
-    [60, 20, 220],    # person
-    [0, 0, 255],      # rider
-    [142, 0, 0],      # car
-    [70, 0, 0],       # truck
-    [100, 60, 0],     # bus
-    [100, 80, 0],     # train
-    [230, 0, 0],      # motorcycle
-    [32, 11, 119],    # bicycle
-], dtype=np.uint8)
-
-CLASSES = DEFAULT_CLASSES
-_SEG_OUTPUT_LOGGED = False
+IMG_SIZE = (112, 112)  # (width, height); refreshed from the HEF input at startup
+EMBEDDING_DIM = 512
+_ARC_OUTPUT_LOGGED = False
 
 def load_classes(path):
-    global CLASSES
-    if not path or not os.path.exists(path):
-        CLASSES = DEFAULT_CLASSES
-        return
+    """ArcFace returns a 512-dim embedding and has no class label table."""
+    if path:
+        print(
+            "Note: ArcFace MobileFaceNet produces face embeddings; "
+            "--class_path is ignored.",
+            flush=True,
+        )
 
-    try:
-        with open(path, 'r', encoding='utf-8') as f:
-            content = f.read().strip()
-            import re
-            items = re.findall(r'"([^"]*)"', content)
-            if items:
-                CLASSES = tuple(items)
-                print(f"Successfully loaded {len(CLASSES)} classes from {path}")
-            else:
-                items = [item.strip().strip('"') for item in content.split(',') if item.strip()]
-                if items:
-                    CLASSES = tuple(items)
-                    print(f"Loaded {len(CLASSES)} classes from {path} (fallback parsing)")
-                else:
-                    print(f"Warning: No classes found in {path}, using default Cityscapes classes")
-                    CLASSES = DEFAULT_CLASSES
-    except Exception as e:
-        print(f"Error loading classes from {path}: {e}. Using default Cityscapes classes")
-        CLASSES = DEFAULT_CLASSES
 
 class DetectionConfig:
     def __init__(self):
@@ -107,6 +59,19 @@ det_config = DetectionConfig()
 
 UPLOAD_DIR = "workspace/uploads"
 OUTPUT_DIR = "workspace/outputs"
+DEMO_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "demo")
+DEMO_IMAGES = {
+    "alice_1.jpeg": "Hailo official sample: Alice 1",
+    "alice_2.jpeg": "Hailo official sample: Alice 2",
+    "alice_3.jpeg": "Hailo official sample: Alice 3",
+    "anna_1.jpeg": "Hailo official sample: Anna 1",
+    "anna_2.jpeg": "Hailo official sample: Anna 2",
+    "anna_3.jpeg": "Hailo official sample: Anna 3",
+}
+DEMO_IDENTITIES = {
+    "Alice": ("alice_1.jpeg", "alice_2.jpeg", "alice_3.jpeg"),
+    "Anna": ("anna_1.jpeg", "anna_2.jpeg", "anna_3.jpeg"),
+}
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
@@ -136,9 +101,9 @@ class VideoAnalyzer:
 
     @staticmethod
     def _open_writer(output_path, width, height, fps):
-        """Try ffmpeg subprocess with libx264 ultrafast first 鈥?on Pi 5 this
+        """Try ffmpeg subprocess with libx264 ultrafast first — on Pi 5 this
         is ~5x faster than cv2's mp4v at 4K (40ms vs 150ms per frame).
-        Falls back to cv2 mp4v if ffmpeg is not installed (e.g., non-Docker run).
+        Falls back to cv2 mp4v if ffmpeg isn't installed (e.g., non-Docker run).
 
         Returns (writer, kind) where kind is 'ffmpeg' or 'mp4v'. The caller
         uses kind to decide whether to write via proc.stdin.write or out.write."""
@@ -206,7 +171,7 @@ class VideoAnalyzer:
             cap.release()
             return
 
-        # Single-threaded loop 鈥?empirical: on Pi 5 with 4K frames, the
+        # Single-threaded loop — empirical: on Pi 5 with 4K frames, the
         # producer/consumer pipeline experiment was 2-3x SLOWER than the
         # straight loop. Likely because 4K BGR frames (~24MB each) in a
         # Python queue trigger heavy GC, and libavcodec's mp4v encoder
@@ -220,14 +185,17 @@ class VideoAnalyzer:
                     break
 
                 if self.model and self.co_helper:
-                    processed_img, lb_info = preprocess_frame(frame, self.co_helper)
+                    processed_img = preprocess_frame(frame, self.co_helper)
                     outputs = self.model.run(processed_img)
 
                     if outputs is not None:
-                        # obj, nms = det_config.get()
-                        embedding = post_process_hailo(outputs, 0, 0, IMG_SIZE[1], IMG_SIZE[0])
+                        obj, nms = det_config.get()
+                        embedding = post_process_hailo(
+                            outputs, obj, nms, IMG_SIZE[1], IMG_SIZE[0]
+                        )
                         if embedding is not None:
                             draw_embedding_status(frame, embedding)
+
                 if kind == 'ffmpeg':
                     out.stdin.write(frame.tobytes())
                 else:
@@ -259,7 +227,7 @@ class VideoAnalyzer:
 
 video_analyzer = VideoAnalyzer()
 
-app = FastAPI(title="reComputer Hailo-CV Web Preview (CM5 + Hailo-10H)")
+app = FastAPI(title="reComputer ArcFace MobileFaceNet (CM5 + Hailo-10H)")
 
 @app.get("/api/config")
 async def get_config():
@@ -326,6 +294,189 @@ async def download_video(filename: str):
 
 _global_model = None
 _global_co_helper = None
+_inference_lock = threading.Lock()
+_demo_embedding_cache = {}
+
+
+def _decode_image_bytes(contents):
+    image = cv2.imdecode(np.frombuffer(contents, np.uint8), cv2.IMREAD_COLOR)
+    if image is None:
+        raise HTTPException(status_code=400, detail="Cannot decode image")
+    return image
+
+
+def _demo_image_path(filename):
+    if filename not in DEMO_IMAGES:
+        raise HTTPException(status_code=404, detail="Unknown demo image")
+    path = os.path.join(DEMO_DIR, filename)
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="Demo image is missing")
+    return path
+
+
+async def _read_face_input(upload, demo_name, field_name):
+    if upload is not None:
+        return _decode_image_bytes(await upload.read()), upload.filename or field_name
+    if demo_name:
+        path = _demo_image_path(demo_name)
+        image = cv2.imread(path, cv2.IMREAD_COLOR)
+        if image is None:
+            raise HTTPException(status_code=500, detail=f"Cannot read {demo_name}")
+        return image, DEMO_IMAGES[demo_name]
+    raise HTTPException(
+        status_code=400,
+        detail=f"Provide {field_name} as an uploaded image or official demo image",
+    )
+
+
+def _extract_embedding(image):
+    if _global_model is None or _global_co_helper is None:
+        raise HTTPException(status_code=503, detail="Model not initialized")
+    with _inference_lock:
+        outputs = _global_model.run(preprocess_frame(image, _global_co_helper))
+    embedding = post_process_hailo(outputs, 0, 0, IMG_SIZE[1], IMG_SIZE[0])
+    if embedding is None:
+        raise HTTPException(status_code=500, detail="Model returned no embedding")
+    return np.asarray(embedding, dtype=np.float32).reshape(-1)
+
+
+def _normalize_embedding(embedding):
+    norm = float(np.linalg.norm(embedding))
+    if not np.isfinite(norm) or norm <= 0:
+        raise HTTPException(status_code=500, detail="Invalid zero-length embedding")
+    return embedding / norm
+
+
+def _cosine_similarity(first, second):
+    similarity = float(np.dot(first, second))
+    return float(np.clip(similarity, -1.0, 1.0))
+
+
+def _get_demo_embedding(filename):
+    cached = _demo_embedding_cache.get(filename)
+    if cached is not None:
+        return cached
+    image = cv2.imread(_demo_image_path(filename), cv2.IMREAD_COLOR)
+    if image is None:
+        raise HTTPException(status_code=500, detail=f"Cannot read {filename}")
+    embedding = _normalize_embedding(_extract_embedding(image))
+    _demo_embedding_cache[filename] = embedding
+    return embedding
+
+
+def _select_demo_threshold(positive_scores, negative_scores):
+    """Select a demo-only threshold using balanced error on bundled samples."""
+    min_positive = min(positive_scores)
+    max_negative = max(negative_scores)
+    if min_positive > max_negative:
+        return (min_positive + max_negative) / 2.0, 0.0, True
+
+    all_scores = sorted(set(positive_scores + negative_scores))
+    candidates = [-1.0]
+    candidates.extend(
+        (left + right) / 2.0 for left, right in zip(all_scores, all_scores[1:])
+    )
+    candidates.append(1.0)
+
+    best = None
+    for threshold in candidates:
+        false_negative_rate = sum(score < threshold for score in positive_scores) / len(
+            positive_scores
+        )
+        false_positive_rate = sum(score >= threshold for score in negative_scores) / len(
+            negative_scores
+        )
+        balanced_error = (false_negative_rate + false_positive_rate) / 2.0
+        candidate = (balanced_error, abs(false_negative_rate - false_positive_rate), threshold)
+        if best is None or candidate < best:
+            best = candidate
+    return best[2], best[0], False
+
+
+@app.get("/api/demo/{filename}")
+async def demo_image(filename: str):
+    return FileResponse(_demo_image_path(filename), media_type="image/jpeg")
+
+
+@app.post("/api/models/arcface_mobilefacenet/calibrate")
+async def calibrate_demo_threshold():
+    """Calibrate a non-production threshold from the bundled Hailo examples."""
+    embeddings = {
+        filename: _get_demo_embedding(filename) for filename in DEMO_IMAGES
+    }
+
+    positive_scores = []
+    for filenames in DEMO_IDENTITIES.values():
+        for index, first in enumerate(filenames):
+            for second in filenames[index + 1 :]:
+                positive_scores.append(
+                    _cosine_similarity(embeddings[first], embeddings[second])
+                )
+
+    negative_scores = []
+    alice_files = DEMO_IDENTITIES["Alice"]
+    anna_files = DEMO_IDENTITIES["Anna"]
+    for alice in alice_files:
+        for anna in anna_files:
+            negative_scores.append(
+                _cosine_similarity(embeddings[alice], embeddings[anna])
+            )
+
+    threshold, balanced_error, separated = _select_demo_threshold(
+        positive_scores, negative_scores
+    )
+    return {
+        "success": True,
+        "recommended_threshold": threshold,
+        "same_person": {
+            "pairs": len(positive_scores),
+            "minimum": min(positive_scores),
+            "maximum": max(positive_scores),
+            "mean": float(np.mean(positive_scores)),
+        },
+        "different_people": {
+            "pairs": len(negative_scores),
+            "minimum": min(negative_scores),
+            "maximum": max(negative_scores),
+            "mean": float(np.mean(negative_scores)),
+        },
+        "separated": separated,
+        "balanced_error": balanced_error,
+        "note": (
+            "Demo-only threshold derived from six bundled Hailo samples. "
+            "Do not use it for access control or production identity decisions."
+        ),
+    }
+
+
+@app.post("/api/models/arcface_mobilefacenet/compare")
+async def compare_faces(
+    reference: Optional[UploadFile] = File(None),
+    candidate: Optional[UploadFile] = File(None),
+    reference_demo: Optional[str] = Form(None),
+    candidate_demo: Optional[str] = Form(None),
+):
+    """Compare two single-face images without applying an uncalibrated identity threshold."""
+    reference_image, reference_source = await _read_face_input(
+        reference, reference_demo, "reference"
+    )
+    candidate_image, candidate_source = await _read_face_input(
+        candidate, candidate_demo, "candidate"
+    )
+
+    reference_embedding = _normalize_embedding(_extract_embedding(reference_image))
+    candidate_embedding = _normalize_embedding(_extract_embedding(candidate_image))
+    similarity = _cosine_similarity(reference_embedding, candidate_embedding)
+
+    return {
+        "success": True,
+        "reference": reference_source,
+        "candidate": candidate_source,
+        "similarity": similarity,
+        "distance": 1.0 - similarity,
+        "dimension": int(reference_embedding.size),
+        "note": "Cosine similarity only; no identity threshold is applied.",
+    }
 
 @app.post("/api/models/arcface_mobilefacenet/predict")
 async def predict(
@@ -375,15 +526,12 @@ async def predict(
 
         h, w = img.shape[:2]
 
-        input_img, lb_info = preprocess_frame(img, _global_co_helper)
+        input_img = preprocess_frame(img, _global_co_helper)
         outputs = _global_model.run(input_img)
 
         embedding = post_process_hailo(outputs, 0, 0, IMG_SIZE[1], IMG_SIZE[0])
-
         if embedding is None:
             return {"success": False, "message": "Model returned no embedding"}
-
-        draw_embedding_status(img, embedding)
 
         return {
             "success": True,
@@ -516,7 +664,7 @@ async def index():
     return Response(content="""
     <html>
       <head>
-        <title>reComputer Hailo-CV Web Preview</title>
+        <title>reComputer ArcFace MobileFaceNet</title>
         <style>
           body { background-color: #1a1a1a; color: white; text-align: center; font-family: sans-serif; margin: 0; padding: 20px; }
           .container { max-width: 1200px; margin: 0 auto; }
@@ -544,38 +692,64 @@ async def index():
           table { width: 100%; border-collapse: collapse; margin-top: 15px; }
           th, td { text-align: left; padding: 10px; border-bottom: 1px solid #444; }
           th { color: #888; }
+          .compare-panel { background: #2a2a2a; border-radius: 10px; padding: 24px; text-align: left; }
+          .compare-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
+          .face-card { background: #202020; border: 1px solid #444; border-radius: 8px; padding: 16px; }
+          .face-preview { width: 100%; height: 300px; object-fit: contain; background: #111; border-radius: 6px; margin: 12px 0; }
+          .demo-actions { margin: 16px 0; }
+          .result-box { margin-top: 20px; padding: 18px; border: 1px solid #00e676; border-radius: 8px; background: #15351f; }
+          .similarity { color: #00e676; font-size: 2rem; font-family: monospace; font-weight: bold; }
+          .threshold-panel { margin-top: 18px; padding: 16px; background: #202020; border-radius: 8px; }
+          .decision { margin-top: 12px; font-size: 1.25rem; font-weight: bold; }
+          .hint { color: #aaa; line-height: 1.5; }
+          @media (max-width: 720px) { .compare-grid { grid-template-columns: 1fr; } }
         </style>
       </head>
       <body>
         <div class="container">
-          <h1>CM5 + Hailo-10H Real-time Detection</h1>
+          <h1>ArcFace MobileFaceNet · CM5 + Hailo-10H</h1>
+          <p class="hint">Compare two single-face images with 512D ArcFace embeddings.</p>
 
           <div class="tabs">
-            <div class="tab active" onclick="showTab('realtime')">Real-time Detection</div>
-            <div class="tab" onclick="showTab('analysis')">Local Video Analysis</div>
+            <div class="tab active" onclick="showTab('compare', this)">Face Comparison</div>
+            <div class="tab" onclick="showTab('analysis', this)">Local Video Processing</div>
           </div>
 
-          <div id="realtime" class="tab-content active">
-            <div class="video-box">
-              <img id="streamImg" src="/api/video_feed" style="max-width: 100%; height: auto;">
-            </div>
+          <div id="compare" class="tab-content active">
+            <div class="compare-panel">
+              <div class="demo-actions">
+                <strong>Hailo official examples:</strong>
+                <button class="btn" onclick="loadDemoPair('alice_1.jpeg', 'alice_2.jpeg')">Same person · Alice</button>
+                <button class="btn" onclick="loadDemoPair('alice_1.jpeg', 'anna_1.jpeg')">Different people · Alice / Anna</button>
+              </div>
 
-            <div class="controls">
-              <div class="control-group">
-                <label>Confidence Threshold</label>
-                <div class="slider-container">
-                  <input type="range" id="confSlider" min="0.01" max="1.0" step="0.01" value="0.25">
-                  <span id="confValue" class="value-display">0.25</span>
+              <div class="compare-grid">
+                <div class="face-card">
+                  <h3>Reference face</h3>
+                  <input type="file" id="referenceInput" accept="image/jpeg,image/png" onchange="selectImage('reference')">
+                  <img id="referencePreview" class="face-preview" alt="Reference face preview">
+                  <div id="referenceLabel" class="hint">Choose an image or an official example.</div>
+                </div>
+                <div class="face-card">
+                  <h3>Candidate face</h3>
+                  <input type="file" id="candidateInput" accept="image/jpeg,image/png" onchange="selectImage('candidate')">
+                  <img id="candidatePreview" class="face-preview" alt="Candidate face preview">
+                  <div id="candidateLabel" class="hint">Choose an image or an official example.</div>
                 </div>
               </div>
 
-              <div class="control-group">
-                <label>IOU Threshold (applied on top of built-in NMS)</label>
+              <button id="compareButton" class="btn" onclick="compareFaces()">Compare embeddings</button>
+              <div id="compareResult" class="result-box" style="display:none"></div>
+              <div class="threshold-panel">
+                <label for="thresholdSlider"><strong>Demo similarity threshold</strong></label>
                 <div class="slider-container">
-                  <input type="range" id="iouSlider" min="0.01" max="1.0" step="0.01" value="0.45">
-                  <span id="iouValue" class="value-display">0.45</span>
+                  <input type="range" id="thresholdSlider" min="-1" max="1" step="0.001" value="0" disabled oninput="updateThreshold()">
+                  <span id="thresholdValue" class="value-display">calibrating</span>
                 </div>
+                <button id="calibrateButton" class="btn" onclick="calibrateThreshold()">Recalibrate with official samples</button>
+                <div id="calibrationSummary" class="hint">Running six official Hailo samples on this device...</div>
               </div>
+              <p class="hint">The threshold is derived from six bundled Hailo sample images on this device. It is useful for this demonstration only and must not be used for access control, authentication, or production biometric decisions.</p>
             </div>
           </div>
 
@@ -615,47 +789,118 @@ async def index():
         </div>
 
         <script>
-          function showTab(tabId) {
+          let selectedDemos = { reference: null, candidate: null };
+          let demoThreshold = null;
+          let lastComparison = null;
+
+          function showTab(tabId, tabElement) {
             document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
             document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
             document.getElementById(tabId).classList.add('active');
-            event.currentTarget.classList.add('active');
+            tabElement.classList.add('active');
 
-            if (tabId === 'realtime') {
-                document.getElementById('streamImg').src = '/api/video_feed';
-            } else {
-                document.getElementById('streamImg').src = '';
-                refreshFileList();
+            if (tabId === 'analysis') refreshFileList();
+          }
+
+          function setPreview(side, src, label) {
+            document.getElementById(side + 'Preview').src = src;
+            document.getElementById(side + 'Label').innerText = label;
+          }
+
+          function selectImage(side) {
+            const input = document.getElementById(side + 'Input');
+            const file = input.files[0];
+            selectedDemos[side] = null;
+            if (file) setPreview(side, URL.createObjectURL(file), file.name);
+          }
+
+          function loadDemoPair(referenceName, candidateName) {
+            selectedDemos.reference = referenceName;
+            selectedDemos.candidate = candidateName;
+            document.getElementById('referenceInput').value = '';
+            document.getElementById('candidateInput').value = '';
+            setPreview('reference', '/api/demo/' + referenceName, 'Hailo official · ' + referenceName);
+            setPreview('candidate', '/api/demo/' + candidateName, 'Hailo official · ' + candidateName);
+            compareFaces();
+          }
+
+          function renderComparison(data) {
+            const result = document.getElementById('compareResult');
+            const decision = demoThreshold === null
+              ? '<div class="decision hint">Threshold calibration is still running.</div>'
+              : data.similarity >= demoThreshold
+                ? '<div class="decision" style="color:#00e676">At or above demo threshold · likely same person</div>'
+                : '<div class="decision" style="color:#ffb74d">Below demo threshold · likely different people</div>';
+            result.innerHTML = `
+              <div>Cosine similarity</div>
+              <div class="similarity">${data.similarity.toFixed(4)}</div>
+              ${decision}
+              <div class="hint">Distance: ${data.distance.toFixed(4)} · Embedding: ${data.dimension}D</div>
+              <div class="hint">${data.reference} ↔ ${data.candidate}</div>
+            `;
+          }
+
+          function updateThreshold() {
+            const slider = document.getElementById('thresholdSlider');
+            demoThreshold = parseFloat(slider.value);
+            document.getElementById('thresholdValue').innerText = demoThreshold.toFixed(3);
+            if (lastComparison) renderComparison(lastComparison);
+          }
+
+          async function calibrateThreshold() {
+            const button = document.getElementById('calibrateButton');
+            const summary = document.getElementById('calibrationSummary');
+            const slider = document.getElementById('thresholdSlider');
+            button.disabled = true;
+            summary.innerText = 'Running six official Hailo samples on this device...';
+            try {
+              const response = await fetch('/api/models/arcface_mobilefacenet/calibrate', { method: 'POST' });
+              const data = await response.json();
+              if (!response.ok || !data.success) throw new Error(data.detail || data.message || 'Calibration failed');
+              slider.disabled = false;
+              slider.value = data.recommended_threshold;
+              updateThreshold();
+              const overlap = data.separated ? 'The bundled sample ranges are separated.' : 'The bundled sample ranges overlap; balanced-error selection was used.';
+              summary.innerText = `Recommended ${data.recommended_threshold.toFixed(4)} · same-person range ${data.same_person.minimum.toFixed(4)}–${data.same_person.maximum.toFixed(4)} · different-person range ${data.different_people.minimum.toFixed(4)}–${data.different_people.maximum.toFixed(4)} · ${overlap}`;
+            } catch (error) {
+              summary.innerText = 'Calibration failed: ' + error.message;
+              document.getElementById('thresholdValue').innerText = 'unavailable';
+            } finally {
+              button.disabled = false;
             }
           }
 
-          const confSlider = document.getElementById('confSlider');
-          const iouSlider = document.getElementById('iouSlider');
-          const confValue = document.getElementById('confValue');
-          const iouValue = document.getElementById('iouValue');
+          async function compareFaces() {
+            const referenceFile = document.getElementById('referenceInput').files[0];
+            const candidateFile = document.getElementById('candidateInput').files[0];
+            if (!referenceFile && !selectedDemos.reference) return alert('Select a reference face');
+            if (!candidateFile && !selectedDemos.candidate) return alert('Select a candidate face');
 
-          function updateConfig() {
-            const obj_thresh = parseFloat(confSlider.value);
-            const nms_thresh = parseFloat(iouSlider.value);
-            confValue.innerText = obj_thresh.toFixed(2);
-            iouValue.innerText = nms_thresh.toFixed(2);
+            const formData = new FormData();
+            if (referenceFile) formData.append('reference', referenceFile);
+            else formData.append('reference_demo', selectedDemos.reference);
+            if (candidateFile) formData.append('candidate', candidateFile);
+            else formData.append('candidate_demo', selectedDemos.candidate);
 
-            fetch('/api/config', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ obj_thresh, nms_thresh })
-            });
+            const button = document.getElementById('compareButton');
+            const result = document.getElementById('compareResult');
+            button.disabled = true;
+            button.innerText = 'Comparing...';
+            result.style.display = 'block';
+            result.innerHTML = 'Running two Hailo inferences...';
+            try {
+              const response = await fetch('/api/models/arcface_mobilefacenet/compare', { method: 'POST', body: formData });
+              const data = await response.json();
+              if (!response.ok || !data.success) throw new Error(data.detail || data.message || 'Comparison failed');
+              lastComparison = data;
+              renderComparison(data);
+            } catch (error) {
+              result.innerHTML = '<span style="color:#ff5252">' + error.message + '</span>';
+            } finally {
+              button.disabled = false;
+              button.innerText = 'Compare embeddings';
+            }
           }
-
-          confSlider.oninput = updateConfig;
-          iouSlider.oninput = updateConfig;
-
-          fetch('/api/config').then(res => res.json()).then(data => {
-            confSlider.value = data.obj_thresh;
-            iouSlider.value = data.nms_thresh;
-            confValue.innerText = data.obj_thresh.toFixed(2);
-            iouValue.innerText = data.nms_thresh.toFixed(2);
-          });
 
           async function uploadVideo() {
             const fileInput = document.getElementById('videoUpload');
@@ -745,6 +990,8 @@ async def index():
           fetch('/api/video/status').then(res => res.json()).then(data => {
             if (data.is_processing) startStatusPolling();
           });
+
+          calibrateThreshold();
         </script>
       </body>
     </html>
@@ -761,27 +1008,55 @@ def run_fastapi(host, port):
 
     uvicorn.run(app, host=host, port=port, log_level="info", log_config=None)
 
-def _primary_output_tensor(hailo_output):
+
+def _iter_output_tensors(hailo_output):
     if isinstance(hailo_output, dict):
-        return next(iter(hailo_output.values()))
-    if isinstance(hailo_output, (list, tuple)):
-        return hailo_output[0]
-    return hailo_output
+        for name, tensor in hailo_output.items():
+            yield name, tensor
+    elif isinstance(hailo_output, (list, tuple)):
+        for idx, tensor in enumerate(hailo_output):
+            yield str(idx), tensor
+    else:
+        yield "output", hailo_output
+
+
+def _embedding_tensor(hailo_output):
+    """Pick the embedding vstream: prefer the fc1 head, else the first output."""
+    best = None
+    for name, tensor in _iter_output_tensors(hailo_output):
+        arr = np.asarray(tensor)
+        if best is None:
+            best = arr
+        if str(name).rstrip("/").endswith("fc1"):
+            return arr
+    return best
+
 
 def post_process_hailo(hailo_output, obj_thresh, nms_thresh, input_h, input_w):
-    """Extract 512-dim face embedding."""
-    global _SEG_OUTPUT_LOGGED
+    """Extract the 512-dim ArcFace face embedding from the Hailo vstreams."""
+    global _ARC_OUTPUT_LOGGED
+
     if hailo_output is None:
         return None
-    embedding = np.asarray(_primary_output_tensor(hailo_output)).flatten()
-    if not _SEG_OUTPUT_LOGGED:
-        print(f"[ArcFace] embedding dim: {len(embedding)}", flush=True)
-        _SEG_OUTPUT_LOGGED = True
+
+    if not _ARC_OUTPUT_LOGGED:
+        seen = "; ".join(
+            f"{name}:{tuple(np.asarray(t).shape)}" for name, t in _iter_output_tensors(hailo_output)
+        )
+        print(f"[ArcFace] outputs: {seen}", flush=True)
+        _ARC_OUTPUT_LOGGED = True
+
+    tensor = _embedding_tensor(hailo_output)
+    if tensor is None:
+        return None
+    embedding = np.asarray(tensor, dtype=np.float32).reshape(-1)
+    if embedding.size == 0 or not np.all(np.isfinite(embedding)):
+        return None
     return embedding
 
 
 def draw_embedding_status(image, embedding):
-    """Annotate preview frames without pretending an embedding is a detection."""
+    """Annotate the preview without pretending an embedding is a detection."""
     if embedding is None:
         return image
     cv2.putText(
@@ -795,21 +1070,20 @@ def draw_embedding_status(image, embedding):
     )
     return image
 
+
 def preprocess_frame(frame, co_helper):
-    """Letterbox + BGR to RGB. Returns (img, lb_info) where lb_info captures the
-    exact ratio + padding used for this frame so the mask can be un-letterboxed
-    independent of any shared co_helper state (the helper appends to its own
-    list across threads, so relying on its last entry is racy)."""
+    """Letterbox to 112x112 and convert BGR to RGB.
+
+    The HEF carries its own normalization (an in-net normalization layer), so
+    the app feeds raw uint8 pixels in RGB order.
+    """
     if getattr(co_helper, "letter_box_info_list", None) is not None:
         co_helper.letter_box_info_list.clear()
-    img, ratio, (dw, dh) = co_helper.letter_box(
-        im=frame.copy(),
-        new_shape=(IMG_SIZE[1], IMG_SIZE[0]),
-        pad_color=(0, 0, 0),
-        info_need=True,
+    img = co_helper.letter_box(
+        im=frame.copy(), new_shape=(IMG_SIZE[1], IMG_SIZE[0]), pad_color=(0, 0, 0)
     )
-    img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-    return img, (ratio, dw, dh)
+    return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+
 
 def inference_loop(cap, model, co_helper, is_video_file, target_fps):
     """Capture + preprocess + Hailo inference + draw on full-res frame.
@@ -820,7 +1094,8 @@ def inference_loop(cap, model, co_helper, is_video_file, target_fps):
     no human needs a 100 fps preview, and the leftover budget keeps offline
     video analysis healthy. Pass 0 to disable the cap.
 
-    When VideoAnalyzer is running, the loop drops to 1 fps automatically; a frozen preview is fine for a few seconds, and the freed CPU/Hailo
+    When VideoAnalyzer is running, the loop drops to 1 fps automatically —
+    a frozen preview is fine for a few seconds, and the freed CPU/Hailo
     cycles roughly halve the analyze wall time."""
     fps_counter = 0
     target_period = 1.0 / target_fps if target_fps > 0 else 0
@@ -840,14 +1115,16 @@ def inference_loop(cap, model, co_helper, is_video_file, target_fps):
                     continue
                 break
 
-            processed_img, lb_info = preprocess_frame(frame, co_helper)
+            processed_img = preprocess_frame(frame, co_helper)
             start_time = time.time()
             outputs = model.run(processed_img)
             inference_time = time.time() - start_time
 
             if outputs is not None:
-                # obj, nms = det_config.get()
-                embedding = post_process_hailo(outputs, 0, 0, IMG_SIZE[1], IMG_SIZE[0])
+                obj, nms = det_config.get()
+                embedding = post_process_hailo(
+                    outputs, obj, nms, IMG_SIZE[1], IMG_SIZE[0]
+                )
                 if embedding is not None:
                     draw_embedding_status(frame, embedding)
 
@@ -889,7 +1166,7 @@ def encode_loop(preview_w, preview_h, jpeg_quality):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='ArcFace MobileFaceNet embedding extraction on CM5 + Hailo-10H (Web Preview Mode)')
+    parser = argparse.ArgumentParser(description='ArcFace MobileFaceNet on CM5 + Hailo-10H (Web Preview Mode)')
     parser.add_argument('--model_path', type=str, required=True, help='Path to .hef model (Hailo Executable Format)')
     parser.add_argument('--camera_id', type=int, default=0, help='Camera device ID (default: 0 for /dev/video0). Use -1 to disable camera and run web-only mode.')
     parser.add_argument('--video_path', type=str, help='Path to video file (overrides camera_id)')
@@ -913,9 +1190,7 @@ def main():
 
     global _global_model, _global_co_helper, IMG_SIZE
     model = HailoInfer(args.model_path)
-    # Pull the real (H, W) out of the .hef so any segmentation model (513, 640,
-    # 1024, non-square, etc.) works without editing constants. Stored as (W, H)
-    # to match the rest of the file.
+    # Take the real (W, H) from the HEF instead of trusting the constant.
     IMG_SIZE = (model.input_w, model.input_h)
     print(f"Model input size: {model.input_w}x{model.input_h}", flush=True)
     co_helper = COCO_test_helper(enable_letter_box=True)
@@ -950,7 +1225,7 @@ def main():
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         # Ask the camera to deliver MJPG so USB bandwidth isn't wasted on raw
         # YUYV. Most modern USB webcams do MJPG natively; if not, V4L2 quietly
-        # falls back to YUYV and we just lose this win 鈥?no error.
+        # falls back to YUYV and we just lose this win — no error.
         cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.cam_width)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.cam_height)
@@ -989,4 +1264,3 @@ def main():
 
 if __name__ == '__main__':
     main()
-
