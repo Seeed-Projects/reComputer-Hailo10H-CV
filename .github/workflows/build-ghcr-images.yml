@@ -103,6 +103,7 @@ on:
           - cas_vit_s
           - cas_vit_t
           - deepseek_r1_1.5b
+          - qwen2_1.5b_instruct
 
 permissions:
   contents: read
@@ -379,6 +380,9 @@ jobs:
           - model: deepseek_r1_1.5b
             image: deepseek_r1_1.5b
             description: DeepSeek-R1-Distill-Qwen-1.5B Hailo-Ollama LLM
+          - model: qwen2_1.5b_instruct
+            image: qwen2_1.5b_instruct
+            description: Qwen2-1.5B-Instruct Hailo-Ollama LLM
 
     steps:
       - name: Checkout

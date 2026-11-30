@@ -1,0 +1,133 @@
+# Qwen2-1.5B-Instruct（Hailo-10H）
+
+在 Hailo-10H 上通过官方 Hailo-Ollama 本地部署 Qwen2-1.5B-Instruct。模型完全在
+板子上运行，不依赖云端 API。
+
+## 模型信息
+
+| 项目 | 值 |
+|---|---|
+| 模型 | Qwen2-1.5B-Instruct |
+| Hailo-Ollama 名称 | `qwen2:1.5b` |
+| 格式 | HEF |
+| 量化 | Q4_0 / A8W4 |
+| 参数量 | 1.5B |
+| HEF 大小 | 1,678,182,931 bytes（约 1.56 GB） |
+| Hailo-Ollama blob SHA256 | `ab056548c60945cdf4fb30ca43fc7aeed2b9ffc751ad8d4c201dc4c4ab31e86a` |
+| 上下文长度 | 2048 |
+| 运行时 | HailoRT / Hailo GenAI Model Zoo 5.1.1 |
+| 服务 | Hailo-Ollama 0.5.1 |
+
+HEF 不放进仓库，由 Hailo-Ollama 下载到：
+
+```text
+/usr/share/hailo-ollama/models/blob/sha256_ab056548c60945cdf4fb30ca43fc7aeed2b9ffc751ad8d4c201dc4c4ab31e86a
+```
+
+## 板子要求
+
+- Hailo-10H，`/dev/hailo0`
+- HailoRT / firmware 5.1.1
+- 至少 4GB H10 模组内存；8GB 更宽裕
+- 约 1.6GB 以上可用磁盘
+
+检查：
+
+```bash
+hailortcli fw-control identify
+ls -l /dev/hailo0
+docker --version
+```
+
+## 使用 Docker 运行
+
+预构建镜像包含 Hailo-Ollama、固定版本 5.1.1 `libhailort` 和 Qwen2 manifest。
+模型本身在首次启动时拉取到挂载的模型目录。
+
+```bash
+sudo docker run -d \
+  --name hailo-ollama-qwen2 \
+  --privileged \
+  --net=host \
+  --device /dev/hailo0:/dev/hailo0 \
+  -v /usr/share/hailo-ollama/models/blob:/usr/share/hailo-ollama/models/blob \
+  ghcr.io/seeed-projects/recomputer-hailo10h-cv/qwen2_1.5b_instruct:latest
+```
+
+首次启动会下载约 1.56GB 模型。查看日志：
+
+```bash
+sudo docker logs -f hailo-ollama-qwen2
+```
+
+GHCR 镜像由 GitHub Actions 构建。本地测试可以先执行下面的“本地构建”，然后把运行命令中的镜像名替换为 `qwen2_1.5b_instruct:local`。
+
+宿主机驱动和固件必须是 5.1.1，与镜像内运行时一致。设置
+`HAILO_OLLAMA_PULL=0` 可跳过首次自动下载。
+
+如果宿主机上已经运行原生 `hailo-ollama`，先停止它，否则 8000 端口会冲突：
+
+```bash
+pkill hailo-ollama || true
+```
+
+## 本地构建
+
+在仓库根目录执行：
+
+```bash
+docker build \
+  -f docker/hailo10h/qwen2_1.5b_instruct.dockerfile \
+  -t qwen2_1.5b_instruct:local \
+  src/hailo10h_qwen2_1.5b_instruct
+```
+
+## REST API
+
+服务启动后 API 在 `http://<开发板IP>:8000`。
+
+```bash
+curl -sS http://127.0.0.1:8000/api/chat \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "qwen2:1.5b",
+    "messages": [{"role": "user", "content": "用一句话介绍你自己"}],
+    "stream": false,
+    "options": {"num_predict": 64}
+  }'
+```
+
+常用接口：
+
+| 接口 | 方法 | 说明 |
+|---|---|---|
+| `/api/version` | GET | 服务版本 |
+| `/api/tags` | GET | 本地已安装模型 |
+| `/hailo/v1/list` | GET | 可下载模型 |
+| `/api/pull` | POST | 下载模型 |
+| `/api/chat` | POST | 对话 |
+| `/api/generate` | POST | 文本生成 |
+| `/api/ps` | GET | 当前已加载模型 |
+
+## 测试
+
+```bash
+python3 test_chat.py --prompt "用一句话介绍你自己" --tokens 64
+```
+
+实测（Docker 容器，HailoRT 5.1.1）：
+
+- 镜像 `qwen2_1.5b_instruct:local` 构建成功
+- 容器从挂载的模型目录直接识别 `qwen2:1.5b`，没有重复下载
+- 首次容器请求约 13.65 秒，包含模型加载
+- 第二次请求生成 11 tokens 约 1.68 秒
+- 原生方式生成 37 tokens 约 4.88 秒，约 7.6 tokens/s，与官方 8.18 tokens/s 同一量级
+
+详见 `TEST_REPORT.md`。
+
+## 注意
+
+- 不要把 1.56GB HEF 提交到 Git 或打进 Docker 镜像。
+- 同一块 H10 不要同时跑两个 LLM/VLM。
+- Hailo-Ollama 单连接、单请求处理。
+- 服务没有认证或 TLS，8000 端口应只暴露在可信网络中。
