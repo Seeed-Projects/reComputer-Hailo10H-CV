@@ -12,7 +12,7 @@ official Hailo GenAI model library into:
 - Hailo-Ollama name: `qwen2:1.5b`
 - Size: `1,678,182,931` bytes
 - Blob SHA256: `ab056548c60945cdf4fb30ca43fc7aeed2b9ffc751ad8d4c201dc4c4ab31e86a`
-- Quantization: Q4_0
+- Quantization: A8W4 (4-bit weights, 8-bit activations; Hailo-Ollama label Q4_0)
 - Parameters: 1.5B
 - Context length: 2048
 - Runtime: HailoRT / Hailo GenAI Model Zoo 5.1.1

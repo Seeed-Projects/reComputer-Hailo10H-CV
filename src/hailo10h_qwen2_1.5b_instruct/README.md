@@ -10,7 +10,7 @@ server. The model runs entirely on the board and does not depend on a cloud API.
 | Model | Qwen2-1.5B-Instruct |
 | Hailo-Ollama name | `qwen2:1.5b` |
 | Format | HEF |
-| Quantization | Q4_0 / A8W4 |
+| Quantization | A8W4 (4-bit weights, 8-bit activations; Hailo-Ollama label Q4_0) |
 | Parameters | 1.5B |
 | HEF size | 1,678,182,931 bytes (about 1.56 GB) |
 | Hailo-Ollama blob SHA256 | `ab056548c60945cdf4fb30ca43fc7aeed2b9ffc751ad8d4c201dc4c4ab31e86a` |

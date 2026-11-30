@@ -10,7 +10,7 @@
 | 模型 | Qwen2-1.5B-Instruct |
 | Hailo-Ollama 名称 | `qwen2:1.5b` |
 | 格式 | HEF |
-| 量化 | Q4_0 / A8W4 |
+| 量化 | A8W4（权重 4-bit，激活 8-bit；Hailo-Ollama 标签 Q4_0） |
 | 参数量 | 1.5B |
 | HEF 大小 | 1,678,182,931 bytes（约 1.56 GB） |
 | Hailo-Ollama blob SHA256 | `ab056548c60945cdf4fb30ca43fc7aeed2b9ffc751ad8d4c201dc4c4ab31e86a` |
