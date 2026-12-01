@@ -95,11 +95,35 @@ Useful endpoints:
 The official Hailo-Ollama server is Ollama-compatible and also exposes an
 OpenAI-compatible endpoint on supported versions.
 
-## Docker image
+## Docker interactive mode (default)
 
-The prebuilt image contains the Hailo-Ollama server, the pinned 5.1.1
-`libhailort`, and the DeepSeek manifest. The model itself is pulled into the
-mounted model store on first start.
+The image starts in interactive chat mode by default. The first start downloads
+about 2.2GB and then opens the prompt:
+
+```bash
+sudo docker run --rm -it \
+  --name hailo-ollama \
+  --privileged \
+  --net=host \
+  --device /dev/hailo0:/dev/hailo0 \
+  -v /usr/share/hailo-ollama/models/blob:/usr/share/hailo-ollama/models/blob \
+  ghcr.io/seeed-projects/recomputer-hailo10h-cv/deepseek_r1_1.5b:latest
+```
+
+Chat commands:
+
+```text
+/reset  clear the current conversation
+/help   show help
+/exit   leave the chat
+```
+
+DeepSeek-R1 is a reasoning model; it may print a reasoning prefix before the
+final answer. A small `num_predict` value can cut off that prefix.
+
+## Docker API mode
+
+Add `serve` after the image name to run the REST API server:
 
 ```bash
 sudo docker run -d \
@@ -108,7 +132,7 @@ sudo docker run -d \
   --net=host \
   --device /dev/hailo0:/dev/hailo0 \
   -v /usr/share/hailo-ollama/models/blob:/usr/share/hailo-ollama/models/blob \
-  ghcr.io/seeed-projects/recomputer-hailo10h-cv/deepseek_r1_1.5b:latest
+  ghcr.io/seeed-projects/recomputer-hailo10h-cv/deepseek_r1_1.5b:latest serve
 ```
 
 The host driver and firmware must be 5.1.1 to match the pinned runtime.
@@ -133,7 +157,9 @@ See `TEST_REPORT.md` for the full record.
 
 ## Notes
 
-- This board has no Docker; the resource uses the native Hailo-Ollama package.
+- Both the native Hailo-Ollama package and the prebuilt Docker image are
+  verified. The current deployment runs the container with the model store
+  mounted.
 - Do not commit the 2.2 GB HEF to Git.
 - Do not run another LLM/VLM simultaneously on the same H10.
 - The Hailo-Ollama API is single-connection/one pending request.

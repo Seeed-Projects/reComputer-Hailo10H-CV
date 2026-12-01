@@ -10,6 +10,7 @@ RUN apt-get update \
         curl \
         libssl3 \
         libstdc++6 \
+        python3 \
         zlib1g \
         libzstd1 \
     && rm -rf /var/lib/apt/lists/*
@@ -23,8 +24,9 @@ COPY bin/hailo-ollama /usr/local/bin/hailo-ollama
 COPY manifests/ /usr/share/hailo-ollama/models/manifests/
 COPY config/hailo-ollama.json /etc/xdg/hailo-ollama/hailo-ollama.json
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY chat_cli.py /usr/local/bin/chat_cli.py
 
-RUN chmod 0755 /usr/local/bin/hailo-ollama /usr/local/bin/entrypoint.sh \
+RUN chmod 0755 /usr/local/bin/hailo-ollama /usr/local/bin/entrypoint.sh /usr/local/bin/chat_cli.py \
     && mkdir -p /usr/share/hailo-ollama/models/blob
 
 ENV HAILO_OLLAMA_MODEL=qwen2:1.5b \
@@ -33,4 +35,5 @@ ENV HAILO_OLLAMA_MODEL=qwen2:1.5b \
 EXPOSE 8000
 VOLUME ["/usr/share/hailo-ollama/models/blob"]
 
+CMD ["chat"]
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

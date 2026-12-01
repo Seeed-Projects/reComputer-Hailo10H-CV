@@ -37,10 +37,34 @@ ls -l /dev/hailo0
 docker --version
 ```
 
-## Run With Docker
+## Interactive Chat (Default)
 
-The image contains Hailo-Ollama, the pinned 5.1.1 `libhailort`, and the Qwen2
-manifest. The model is downloaded on first start into the mounted model store.
+The image starts in interactive chat mode by default. The first start downloads
+about 1.56GB and then opens the prompt:
+
+```bash
+sudo docker run --rm -it \
+  --name hailo-ollama-qwen2 \
+  --privileged \
+  --net=host \
+  --device /dev/hailo0:/dev/hailo0 \
+  -v /usr/share/hailo-ollama/models/blob:/usr/share/hailo-ollama/models/blob \
+  ghcr.io/seeed-projects/recomputer-hailo10h-cv/qwen2_1.5b_instruct:latest
+```
+
+Chat commands:
+
+```text
+/reset  clear the current conversation
+/help   show help
+/exit   leave the chat
+```
+
+The Qwen2 model keeps the conversation history inside this process.
+
+## API Service Mode
+
+Add `serve` after the image name to run the REST API server:
 
 ```bash
 sudo docker run -d \
@@ -49,7 +73,7 @@ sudo docker run -d \
   --net=host \
   --device /dev/hailo0:/dev/hailo0 \
   -v /usr/share/hailo-ollama/models/blob:/usr/share/hailo-ollama/models/blob \
-  ghcr.io/seeed-projects/recomputer-hailo10h-cv/qwen2_1.5b_instruct:latest
+  ghcr.io/seeed-projects/recomputer-hailo10h-cv/qwen2_1.5b_instruct:latest serve
 ```
 
 The first start downloads about 1.56GB. Follow the logs with:

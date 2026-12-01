@@ -87,10 +87,33 @@ curl http://127.0.0.1:8000/api/chat \
 | `/api/generate` | POST | 文本生成 |
 | `/api/ps` | GET | 当前已加载模型 |
 
-## Docker 镜像
+## Docker 交互模式（默认）
 
-预构建镜像包含 Hailo-Ollama、固定版本 5.1.1 `libhailort` 和 DeepSeek manifest。
-模型本身在首次启动时拉取到挂载的模型目录。
+镜像默认进入交互式 Chat。首次启动会拉取约 2.2GB 模型，然后直接进入对话：
+
+```bash
+sudo docker run --rm -it \
+  --name hailo-ollama \
+  --privileged \
+  --net=host \
+  --device /dev/hailo0:/dev/hailo0 \
+  -v /usr/share/hailo-ollama/models/blob:/usr/share/hailo-ollama/models/blob \
+  ghcr.io/seeed-projects/recomputer-hailo10h-cv/deepseek_r1_1.5b:latest
+```
+
+对话命令：
+
+```text
+/reset  清空当前对话历史
+/help   查看帮助
+/exit   退出
+```
+
+DeepSeek-R1 是推理模型，回答前可能先输出思考内容；`num_predict` 太小可能截断。
+
+## Docker API 模式
+
+需要 REST API 时，在镜像名后加 `serve`：
 
 ```bash
 sudo docker run -d \
@@ -99,7 +122,7 @@ sudo docker run -d \
   --net=host \
   --device /dev/hailo0:/dev/hailo0 \
   -v /usr/share/hailo-ollama/models/blob:/usr/share/hailo-ollama/models/blob \
-  ghcr.io/seeed-projects/recomputer-hailo10h-cv/deepseek_r1_1.5b:latest
+  ghcr.io/seeed-projects/recomputer-hailo10h-cv/deepseek_r1_1.5b:latest serve
 ```
 
 宿主机驱动和固件必须是 5.1.1，与镜像内运行时一致。
@@ -123,7 +146,7 @@ python3 test_chat.py --prompt "用一句话介绍你自己" --tokens 64
 
 ## 注意
 
-- 当前板子没有 Docker，使用原生 Hailo-Ollama。
+- 板子已安装 Docker，原生 Hailo-Ollama 和预构建镜像两种方式均已验证；当前运行的是容器。
 - 不要把 2.2GB HEF 提交到 Git。
 - 同一块 H10 不要同时跑两个 LLM/VLM。
 - Hailo-Ollama 单连接、单请求处理。

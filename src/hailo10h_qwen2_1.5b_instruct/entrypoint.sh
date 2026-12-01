@@ -3,8 +3,9 @@ set -eu
 
 MODEL="${HAILO_OLLAMA_MODEL:-qwen2:1.5b}"
 BASE_URL="${HAILO_OLLAMA_URL:-http://127.0.0.1:8000}"
+MODE="${1:-chat}"
 
-if [ "$#" -gt 0 ] && [ "$1" != "serve" ]; then
+if [ "$#" -gt 0 ] && [ "$1" != "serve" ] && [ "$1" != "chat" ]; then
   exec "$@"
 fi
 
@@ -36,4 +37,13 @@ fi
 
 echo "Hailo-Ollama ready at $BASE_URL"
 echo "Model: $MODEL"
+
+if [ "$MODE" = "chat" ]; then
+  python3 /usr/local/bin/chat_cli.py
+  STATUS=$?
+  kill "$SERVER_PID" 2>/dev/null || true
+  wait "$SERVER_PID" 2>/dev/null || true
+  exit "$STATUS"
+fi
+
 wait "$SERVER_PID"
