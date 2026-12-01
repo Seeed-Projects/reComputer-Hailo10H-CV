@@ -27,6 +27,18 @@ sudo docker run --rm --privileged --net=host \
   lightface
 ```
 
+Open `http://<BOARD_IP>:8000`. The default **Official Image Test** page uses
+two inputs from the original LightFace repository: a dense crowd and a
+four-person group. The browser draws decoded face boxes and confidence values
+over the source image. You can also upload a JPEG/PNG or use the retained
+camera/video tools. The default container no longer starts the unrelated
+shared `video/test.mp4`.
+
+This Hailo-10H application decodes all eight raw output heads using the
+official four-scale anchors, background/face softmax, SSD variances 10/5, and
+greedy NMS. It does not treat the first output tensor as an already decoded
+`[N, 5]` detection array.
+
 ## API
 
 | Endpoint | Method | Description |
@@ -38,3 +50,4 @@ sudo docker run --rm --privileged --net=host \
 ## Source
 
 HEF from [Hailo Model Zoo](https://github.com/hailo-ai/hailo_model_zoo).
+Demo image provenance is documented in `demo/ATTRIBUTION.md`.

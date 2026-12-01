@@ -36,4 +36,4 @@ EXPOSE 8000
 
 CMD ["python", "web_detection.py", \
      "--model_path", "model/lightface_slim.hef", \
-     "--video_path", "video/test.mp4"]
+     "--camera_id", "-1"]

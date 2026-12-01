@@ -27,6 +27,15 @@ sudo docker run --rm --privileged --net=host \
   lightface
 ```
 
+浏览器打开 `http://<开发板IP>:8000`。默认 **Official Image Test** 页面使用
+LightFace 原始仓库中的密集群体图片和四人合照。页面会把解码后的人脸框与
+置信度绘制到原图上，也可以上传 JPEG/PNG，或使用保留的摄像头/视频功能。
+容器默认不再播放无关的通用 `video/test.mp4`。
+
+Hailo-10H 应用现在会完整解码八个原始输出 head：使用官方四尺度 anchors、
+背景/人脸 softmax、SSD 方差 10/5 和贪心 NMS，不再把第一个输出张量错误地
+当成已经解码的 `[N, 5]` 检测数组。
+
 ## API
 
 | 接口 | 方法 | 说明 |
@@ -38,3 +47,4 @@ sudo docker run --rm --privileged --net=host \
 ## 来源
 
 HEF 模型来自 [Hailo Model Zoo](https://github.com/hailo-ai/hailo_model_zoo)。
+演示图片来源记录在 `demo/ATTRIBUTION.md`。

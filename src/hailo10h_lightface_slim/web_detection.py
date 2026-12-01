@@ -1,9 +1,8 @@
-﻿import os
+import os
 import sys
 import cv2
 import argparse
 import time
-import queue
 import subprocess
 import numpy as np
 import threading
@@ -25,73 +24,54 @@ except ImportError as e:
     HAILO_AVAILABLE = False
     print(f"Warning: HailoRT not available ({e}), inference will fail")
 
-OBJ_THRESH = 0.25
-NMS_THRESH = 0.45
-IMG_SIZE = (320, 240)  # (width, height) must match the .hef input shape
+# LightFace decodes on the CPU (base/lightface.yaml):
+# The zoo nominates score_threshold 0.1 and nms_iou_thresh 0.3 for
+# lightface_slim; the live preview uses a higher confidence cut for a cleaner
+# image — lower the slider to see more.
+OBJ_THRESH = 0.5
+NMS_THRESH = 0.3
+IMG_SIZE = (320, 240)  # (width, height) — 240x320 input, overridden at runtime from the .hef
 
+# Anchor configuration and the decode pipeline live in the
+# "LightFace Slim post-processing" block below.
+_SCALE_FACTORS = (10.0, 5.0)  # SSD decode variances
+
+# LightFace Slim detects a single class: face.
 DEFAULT_CLASSES = (
-    "road", "sidewalk", "building", "wall", "fence", "pole",
-    "traffic_light", "traffic_sign", "vegetation", "terrain", "sky",
-    "person", "rider", "car", "truck", "bus", "train",
-    "motorcycle", "bicycle"
+    "face",
 )
 
-# Cityscapes trainId palette in BGR order because OpenCV images are BGR.
-CITYSCAPES_PALETTE = np.array([
-    [128, 64, 128],   # road
-    [232, 35, 244],   # sidewalk
-    [70, 70, 70],     # building
-    [156, 102, 102],  # wall
-    [153, 153, 190],  # fence
-    [153, 153, 153],  # pole
-    [30, 170, 250],   # traffic light
-    [0, 220, 220],    # traffic sign
-    [35, 142, 107],   # vegetation
-    [152, 251, 152],  # terrain
-    [180, 130, 70],   # sky
-    [60, 20, 220],    # person
-    [0, 0, 255],      # rider
-    [142, 0, 0],      # car
-    [70, 0, 0],       # truck
-    [100, 60, 0],     # bus
-    [100, 80, 0],     # train
-    [230, 0, 0],      # motorcycle
-    [32, 11, 119],    # bicycle
-], dtype=np.uint8)
-
 CLASSES = DEFAULT_CLASSES
-_SEG_OUTPUT_LOGGED = False
 
 def load_classes(path):
     global CLASSES
     if not path or not os.path.exists(path):
         CLASSES = DEFAULT_CLASSES
         return
-
     try:
         with open(path, 'r', encoding='utf-8') as f:
             content = f.read().strip()
-            import re
-            items = re.findall(r'"([^"]*)"', content)
+        import re
+        items = re.findall(r'"([^"]*)"', content)
+        if items:
+            CLASSES = tuple(items)
+            print(f"Successfully loaded {len(CLASSES)} classes from {path}")
+        else:
+            items = [item.strip().strip('"') for item in content.split(',') if item.strip()]
             if items:
                 CLASSES = tuple(items)
-                print(f"Successfully loaded {len(CLASSES)} classes from {path}")
+                print(f"Loaded {len(CLASSES)} classes from {path} (fallback parsing)")
             else:
-                items = [item.strip().strip('"') for item in content.split(',') if item.strip()]
-                if items:
-                    CLASSES = tuple(items)
-                    print(f"Loaded {len(CLASSES)} classes from {path} (fallback parsing)")
-                else:
-                    print(f"Warning: No classes found in {path}, using default Cityscapes classes")
-                    CLASSES = DEFAULT_CLASSES
+                print(f"Warning: No classes found in {path}, using default COCO classes")
+                CLASSES = DEFAULT_CLASSES
     except Exception as e:
-        print(f"Error loading classes from {path}: {e}. Using default Cityscapes classes")
+        print(f"Error loading classes from {path}: {e}. Using default COCO classes")
         CLASSES = DEFAULT_CLASSES
 
 class DetectionConfig:
     def __init__(self):
-        self.obj_thresh = 0.25
-        self.nms_thresh = 0.45
+        self.obj_thresh = OBJ_THRESH
+        self.nms_thresh = NMS_THRESH
         self.lock = threading.Lock()
 
     def update(self, obj_thresh, nms_thresh):
@@ -107,6 +87,11 @@ det_config = DetectionConfig()
 
 UPLOAD_DIR = "workspace/uploads"
 OUTPUT_DIR = "workspace/outputs"
+DEMO_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "demo")
+DEMO_IMAGES = {
+    "lightface_crowd.jpg": "Official LightFace sample: dense crowd",
+    "lightface_group.jpg": "Official LightFace sample: four faces",
+}
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
@@ -136,38 +121,19 @@ class VideoAnalyzer:
 
     @staticmethod
     def _open_writer(output_path, width, height, fps):
-        """Try ffmpeg subprocess with libx264 ultrafast first 鈥?on Pi 5 this
-        is ~5x faster than cv2's mp4v at 4K (40ms vs 150ms per frame).
-        Falls back to cv2 mp4v if ffmpeg is not installed (e.g., non-Docker run).
-
-        Returns (writer, kind) where kind is 'ffmpeg' or 'mp4v'. The caller
-        uses kind to decide whether to write via proc.stdin.write or out.write."""
         cmd = [
             'ffmpeg', '-y', '-loglevel', 'error',
-            '-f', 'rawvideo', '-vcodec', 'rawvideo',
-            '-pix_fmt', 'bgr24',
-            '-s', f'{width}x{height}',
-            '-r', f'{fps}',
-            '-i', '-',
-            # ultrafast = simplest motion search; threads=0 lets x264 use all 4 cores.
-            # NOT using -tune zerolatency: it forces single-thread sliced threading,
-            # which on Pi 5 cuts throughput in half. For offline encoding we want
-            # frame-level threading instead.
+            '-f', 'rawvideo', '-vcodec', 'rawvideo', '-pix_fmt', 'bgr24',
+            '-s', f'{width}x{height}', '-r', f'{fps}', '-i', '-',
             '-c:v', 'libx264', '-preset', 'ultrafast', '-threads', '0',
-            '-pix_fmt', 'yuv420p',
-            '-movflags', '+faststart',
-            output_path,
+            '-pix_fmt', 'yuv420p', '-movflags', '+faststart', output_path,
         ]
         try:
-            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
-                                    stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.PIPE)
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             print(f"[VideoAnalyzer] Using ffmpeg libx264 ultrafast", flush=True)
             return proc, 'ffmpeg'
         except FileNotFoundError:
             pass
-
-        # Fallback: cv2 mp4v (works without ffmpeg binary, but slow at 4K)
         fourcc = cv2.VideoWriter_fourcc(*'mp4v')
         out = cv2.VideoWriter(output_path, fourcc, fps, (width, height))
         if out.isOpened():
@@ -181,60 +147,50 @@ class VideoAnalyzer:
         self.progress = 0
         self.error_msg = ""
         self.current_video = os.path.basename(input_path)
-
         cap = cv2.VideoCapture(input_path)
         if not cap.isOpened():
             self.error_msg = f"Error: Cannot open video {input_path}"
             self.is_processing = False
             return
-
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         fps = cap.get(cv2.CAP_PROP_FPS)
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-
         if total_frames <= 0:
             self.error_msg = "Error: Invalid total frames"
             self.is_processing = False
             cap.release()
             return
-
         out, kind = self._open_writer(output_path, width, height, fps)
         if out is None:
             self.error_msg = "Error: No usable video writer (ffmpeg + cv2 mp4v both failed)"
             self.is_processing = False
             cap.release()
             return
-
-        # Single-threaded loop 鈥?empirical: on Pi 5 with 4K frames, the
-        # producer/consumer pipeline experiment was 2-3x SLOWER than the
-        # straight loop. Likely because 4K BGR frames (~24MB each) in a
-        # Python queue trigger heavy GC, and libavcodec's mp4v encoder
-        # doesn't play nicely with concurrent libav decoders on the same
-        # process. The straight loop is the boring-but-fast choice here.
         frame_idx = 0
         try:
             while not self._stop_event.is_set():
                 ret, frame = cap.read()
                 if not ret:
                     break
-
                 if self.model and self.co_helper:
                     processed_img, lb_info = preprocess_frame(frame, self.co_helper)
                     outputs = self.model.run(processed_img)
-
                     if outputs is not None:
-                        # obj, nms = det_config.get()
-                        boxes, confs = post_process_hailo(outputs, 0, 0, IMG_SIZE[1], IMG_SIZE[0])
-                        if boxes is not None:
-                            draw_boxes(frame, boxes, confs, lb_info)
+                        obj, nms = det_config.get()
+                        boxes, scores = post_process_hailo(outputs, obj, nms, IMG_SIZE[1], IMG_SIZE[0])
+                        if boxes is not None and len(boxes) > 0:
+                            real_boxes = restore_boxes(boxes, lb_info)
+                            h, w = frame.shape[:2]
+                            real_boxes[:, [0, 2]] = np.clip(real_boxes[:, [0, 2]], 0, w - 1)
+                            real_boxes[:, [1, 3]] = np.clip(real_boxes[:, [1, 3]], 0, h - 1)
+                            draw_boxes(frame, real_boxes, scores, score_thresh=obj)
                 if kind == 'ffmpeg':
                     out.stdin.write(frame.tobytes())
                 else:
                     out.write(frame)
                 frame_idx += 1
                 self.progress = int((frame_idx / total_frames) * 100)
-
         except Exception as e:
             self.error_msg = f"Process error: {str(e)}"
         finally:
@@ -259,7 +215,7 @@ class VideoAnalyzer:
 
 video_analyzer = VideoAnalyzer()
 
-app = FastAPI(title="reComputer Hailo-CV Web Preview (CM5 + Hailo-10H)")
+app = FastAPI(title="reComputer LightFace Slim Hailo-10H")
 
 @app.get("/api/config")
 async def get_config():
@@ -268,7 +224,7 @@ async def get_config():
 
 @app.post("/api/config")
 async def update_config(config: dict):
-    det_config.update(config.get("obj_thresh", 0.25), config.get("nms_thresh", 0.45))
+    det_config.update(config.get("obj_thresh", OBJ_THRESH), config.get("nms_thresh", NMS_THRESH))
     return {"status": "success"}
 
 @app.post("/api/video/upload")
@@ -289,19 +245,15 @@ async def analyze_video(filename: str = Form(...)):
     input_path = os.path.join(UPLOAD_DIR, filename)
     if not os.path.exists(input_path):
         raise HTTPException(status_code=404, detail="Video not found")
-
     cap = cv2.VideoCapture(input_path)
     if not cap.isOpened():
         raise HTTPException(status_code=400, detail="Cannot open video file")
-
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     cap.release()
-
     name_base = os.path.splitext(filename)[0]
     output_filename = f"{name_base}_{width}x{height}_results.mp4"
     output_path = os.path.join(OUTPUT_DIR, output_filename)
-
     success = video_analyzer.start_analysis(input_path, output_path)
     if success:
         return {"status": "started", "output": output_filename}
@@ -327,10 +279,25 @@ async def download_video(filename: str):
 _global_model = None
 _global_co_helper = None
 
+
+def _demo_image_path(filename):
+    if filename not in DEMO_IMAGES:
+        raise HTTPException(status_code=404, detail="Unknown demo image")
+    path = os.path.join(DEMO_DIR, filename)
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="Demo image is missing")
+    return path
+
+
+@app.get("/api/demo/{filename}")
+async def demo_image(filename: str):
+    return FileResponse(_demo_image_path(filename), media_type="image/jpeg")
+
 @app.post("/api/models/lightface_slim/predict")
 async def predict(
     file: Optional[UploadFile] = File(None),
     video: Optional[UploadFile] = File(None),
+    demo: Optional[str] = Form(None),
     timestamp: Optional[float] = Form(None),
     realtime: Optional[bool] = Form(False),
     conf: Optional[float] = Form(None),
@@ -338,23 +305,22 @@ async def predict(
 ):
     if _global_model is None or _global_co_helper is None:
         return {"success": False, "message": "Model not initialized"}
-
     try:
         img = None
         source_info = ""
-
-        if file:
+        if demo:
+            img = cv2.imread(_demo_image_path(demo), cv2.IMREAD_COLOR)
+            source_info = DEMO_IMAGES[demo]
+        elif file:
             contents = await file.read()
             nparr = np.frombuffer(contents, np.uint8)
             img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
             source_info = "uploaded image"
-
         elif video:
             import tempfile
             with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as tmp:
                 tmp.write(await video.read())
                 tmp_path = tmp.name
-
             cap = cv2.VideoCapture(tmp_path)
             if cap.isOpened():
                 if timestamp is not None:
@@ -365,58 +331,37 @@ async def predict(
                     source_info = f"video frame at {timestamp if timestamp else 0}s"
                 cap.release()
             os.unlink(tmp_path)
-
         if img is None:
             img = frame_buffer.get_raw_frame()
             source_info = "realtime camera frame"
-
         if img is None:
             return {"success": False, "message": "No valid input source found (image, video, or camera)"}
-
         h, w = img.shape[:2]
-
         input_img, lb_info = preprocess_frame(img, _global_co_helper)
         outputs = _global_model.run(input_img)
-
-        boxes, confs = post_process_hailo(outputs, 0, 0, IMG_SIZE[1], IMG_SIZE[0])
-
+        current_obj_thresh, current_nms_thresh = det_config.get()
+        target_conf = conf if conf is not None else current_obj_thresh
+        target_iou = iou if iou is not None else current_nms_thresh
+        boxes, scores = post_process_hailo(outputs, target_conf, target_iou, IMG_SIZE[1], IMG_SIZE[0])
         predictions = []
-        if boxes is not None:
-            draw_boxes(img, boxes, confs, lb_info)
+        if boxes is not None and len(boxes) > 0:
+            real_boxes = restore_boxes(boxes, lb_info)
+            real_boxes[:, [0, 2]] = np.clip(real_boxes[:, [0, 2]], 0, w - 1)
+            real_boxes[:, [1, 3]] = np.clip(real_boxes[:, [1, 3]], 0, h - 1)
+            eff_conf = target_conf if target_conf and target_conf > 0 else _LIGHTFACE_SCORE_THRES
             predictions = [
                 {
-                    "box": [float(value) for value in box],
-                    "confidence": float(confs[index]),
+                    "box": [int(value) for value in real_boxes[index]],
+                    "confidence": float(scores[index]),
                 }
-                for index, box in enumerate(boxes)
-                if float(confs[index]) >= 0.5
+                for index in range(len(real_boxes))
+                if float(scores[index]) >= eff_conf
             ]
-
-        return {
-            "success": True,
-            "source": source_info,
-            "predictions": predictions,
-            "image": {
-                "width": w,
-                "height": h
-            }
-        }
+        return {"success": True, "source": source_info, "predictions": predictions, "image": {"width": w, "height": h}}
     except Exception as e:
         return {"success": False, "message": str(e)}
 
 class FrameBuffer:
-    """Latest-frame buffer with version tracking.
-
-    Two stages separated by version counters:
-      - annotated: 4K BGR frame from the inference thread, waiting to be encoded.
-                   Encode thread blocks on wait_annotated().
-      - jpeg:      downscaled preview JPEG bytes, ready to ship to browsers.
-                   MJPEG stream consumers block on wait_jpeg().
-
-    `raw` mirrors the latest annotated frame for the realtime predict API.
-    Consumers wake on a condvar instead of polling, so a slow network can't
-    cause stale-frame pileup.
-    """
     def __init__(self):
         self.raw = None
         self.annotated = None
@@ -424,30 +369,25 @@ class FrameBuffer:
         self.jpeg = None
         self.jpeg_version = 0
         self.cond = threading.Condition()
-
     def push_annotated(self, frame):
         with self.cond:
             self.raw = frame
             self.annotated = frame
             self.annotated_version += 1
             self.cond.notify_all()
-
     def wait_annotated(self, last_version, timeout=1.0):
         with self.cond:
             self.cond.wait_for(lambda: self.annotated_version > last_version, timeout=timeout)
             return self.annotated, self.annotated_version
-
     def push_jpeg(self, jpeg_bytes):
         with self.cond:
             self.jpeg = jpeg_bytes
             self.jpeg_version += 1
             self.cond.notify_all()
-
     def wait_jpeg(self, last_version, timeout=1.0):
         with self.cond:
             self.cond.wait_for(lambda: self.jpeg_version > last_version, timeout=timeout)
             return self.jpeg, self.jpeg_version
-
     def get_raw_frame(self):
         with self.cond:
             return self.raw.copy() if self.raw is not None else None
@@ -455,13 +395,6 @@ class FrameBuffer:
 frame_buffer = FrameBuffer()
 
 class LatestFrameReader:
-    """Continuously read a live camera and expose only the newest frame.
-
-    USB/V4L2 camera buffers can queue old frames when inference is slower than
-    capture. A single-threaded read/infer loop then shows stale frames even if
-    the web stream itself has no queue. This reader drains the camera in the
-    background and lets inference always consume the latest available frame.
-    """
     def __init__(self, cap):
         self.cap = cap
         self.frame = None
@@ -470,11 +403,9 @@ class LatestFrameReader:
         self._stopped = False
         self._cond = threading.Condition()
         self._thread = threading.Thread(target=self._loop, daemon=True)
-
     def start(self):
         self._thread.start()
         return self
-
     def _loop(self):
         while not stop_event.is_set():
             ret, frame = self.cap.read()
@@ -488,18 +419,14 @@ class LatestFrameReader:
         with self._cond:
             self._stopped = True
             self._cond.notify_all()
-
     def read(self, timeout=1.0):
         with self._cond:
             self._cond.wait_for(
-                lambda: self.version > self._last_read_version or self._stopped,
-                timeout=timeout
-            )
+                lambda: self.version > self._last_read_version or self._stopped, timeout=timeout)
             if self.frame is None:
                 return False, None
             self._last_read_version = self.version
             return True, self.frame.copy()
-
     def stop(self):
         with self._cond:
             self._stopped = True
@@ -522,7 +449,7 @@ async def index():
     return Response(content="""
     <html>
       <head>
-        <title>reComputer Hailo-CV Web Preview</title>
+        <title>reComputer LightFace · Hailo-10H</title>
         <style>
           body { background-color: #1a1a1a; color: white; text-align: center; font-family: sans-serif; margin: 0; padding: 20px; }
           .container { max-width: 1200px; margin: 0 auto; }
@@ -534,7 +461,6 @@ async def index():
           input[type=range] { flex-grow: 1; cursor: pointer; }
           .value-display { min-width: 50px; font-family: monospace; background: #444; padding: 2px 8px; border-radius: 4px; text-align: center; }
           h1 { color: #00e676; }
-          .tab-container { margin-top: 30px; }
           .tabs { display: flex; justify-content: center; margin-bottom: 20px; border-bottom: 2px solid #333; }
           .tab { padding: 10px 30px; cursor: pointer; border-bottom: 3px solid transparent; transition: 0.3s; font-weight: bold; }
           .tab.active { border-bottom-color: #00e676; color: #00e676; }
@@ -550,41 +476,61 @@ async def index():
           table { width: 100%; border-collapse: collapse; margin-top: 15px; }
           th, td { text-align: left; padding: 10px; border-bottom: 1px solid #444; }
           th { color: #888; }
+          .image-test { text-align: left; background: #2a2a2a; padding: 20px; border-radius: 10px; }
+          .image-stage { position: relative; display: inline-block; max-width: 100%; margin-top: 15px; background: #111; }
+          .image-stage img { display: block; max-width: 100%; height: auto; }
+          .image-stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+          .result-box { margin-top: 15px; padding: 12px; border: 1px solid #00e676; border-radius: 6px; color: #00e676; }
+          .hint { color: #aaa; line-height: 1.5; }
         </style>
       </head>
       <body>
         <div class="container">
-          <h1>CM5 + Hailo-10H Real-time Detection</h1>
-
+          <h1>LightFace Slim · CM5 + Hailo-10H</h1>
           <div class="tabs">
-            <div class="tab active" onclick="showTab('realtime')">Real-time Detection</div>
-            <div class="tab" onclick="showTab('analysis')">Local Video Analysis</div>
+            <div class="tab active" onclick="showTab('official', this)">Official Image Test</div>
+            <div class="tab" onclick="showTab('realtime', this)">Real-time Detection</div>
+            <div class="tab" onclick="showTab('analysis', this)">Local Video Analysis</div>
           </div>
-
-          <div id="realtime" class="tab-content active">
+          <div id="official" class="tab-content active">
+            <div class="image-test">
+              <h3>Official LightFace samples</h3>
+              <p class="hint">These images come from the original Ultra-Light-Fast-Generic-Face-Detector repository.</p>
+              <button class="btn" onclick="runOfficialImage('lightface_crowd.jpg')">Dense crowd</button>
+              <button class="btn" onclick="runOfficialImage('lightface_group.jpg')">Four clear faces</button>
+              <div class="control-group">
+                <label>Or upload a JPEG/PNG</label>
+                <input type="file" id="imageUpload" accept="image/jpeg,image/png" onchange="selectTestImage()">
+              </div>
+              <div class="controls">
+                <div class="control-group">
+                  <label>Confidence Threshold</label>
+                  <div class="slider-container">
+                    <input type="range" id="confSlider" min="0.01" max="1.0" step="0.01" value="0.5">
+                    <span id="confValue" class="value-display">0.50</span>
+                  </div>
+                </div>
+                <div class="control-group">
+                  <label>NMS IOU Threshold (CPU)</label>
+                  <div class="slider-container">
+                    <input type="range" id="iouSlider" min="0.01" max="1.0" step="0.01" value="0.3">
+                    <span id="iouValue" class="value-display">0.30</span>
+                  </div>
+                </div>
+                <button id="detectButton" class="btn" onclick="runImageTest()">Detect faces</button>
+              </div>
+              <div class="image-stage">
+                <img id="testImage" alt="LightFace test input">
+                <canvas id="testCanvas"></canvas>
+              </div>
+              <div id="testResult" class="result-box" style="display:none"></div>
+            </div>
+          </div>
+          <div id="realtime" class="tab-content">
             <div class="video-box">
-              <img id="streamImg" src="/api/video_feed" style="max-width: 100%; height: auto;">
-            </div>
-
-            <div class="controls">
-              <div class="control-group">
-                <label>Confidence Threshold</label>
-                <div class="slider-container">
-                  <input type="range" id="confSlider" min="0.01" max="1.0" step="0.01" value="0.25">
-                  <span id="confValue" class="value-display">0.25</span>
-                </div>
-              </div>
-
-              <div class="control-group">
-                <label>IOU Threshold (applied on top of built-in NMS)</label>
-                <div class="slider-container">
-                  <input type="range" id="iouSlider" min="0.01" max="1.0" step="0.01" value="0.45">
-                  <span id="iouValue" class="value-display">0.45</span>
-                </div>
-              </div>
+              <img id="streamImg" style="max-width: 100%; height: auto;">
             </div>
           </div>
-
           <div id="analysis" class="tab-content">
             <div class="video-analysis">
               <h3>Analyze Local Video</h3>
@@ -593,7 +539,6 @@ async def index():
                 <input type="file" id="videoUpload" accept=".mp4">
                 <button class="btn" onclick="uploadVideo()">Upload</button>
               </div>
-
               <div id="processingArea" style="display: none;">
                 <p id="statusText">Processing: <span id="currentFileName">-</span></p>
                 <div class="progress-container">
@@ -602,155 +547,155 @@ async def index():
                 </div>
                 <p id="errorText" style="color: #ff5252;"></p>
               </div>
-
               <div class="control-group">
                 <label>File Management</label>
                 <button class="btn" onclick="refreshFileList()">Refresh List</button>
                 <table>
-                  <thead>
-                    <tr><th>File Name</th><th>Action</th></tr>
-                  </thead>
-                  <tbody id="fileTableBody">
-                  </tbody>
+                  <thead><tr><th>File Name</th><th>Action</th></tr></thead>
+                  <tbody id="fileTableBody"></tbody>
                 </table>
               </div>
             </div>
           </div>
-
           <p style="color: #888; margin-top: 20px;">Streaming via FastAPI + MJPEG | Port: 8000</p>
         </div>
-
         <script>
-          function showTab(tabId) {
+          let selectedDemo = null;
+
+          function showTab(tabId, tabElement) {
             document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
             document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
             document.getElementById(tabId).classList.add('active');
-            event.currentTarget.classList.add('active');
-
-            if (tabId === 'realtime') {
-                document.getElementById('streamImg').src = '/api/video_feed';
-            } else {
-                document.getElementById('streamImg').src = '';
-                refreshFileList();
+            tabElement.classList.add('active');
+            if (tabId === 'realtime') { document.getElementById('streamImg').src = '/api/video_feed'; }
+            else {
+              document.getElementById('streamImg').src = '';
+              if (tabId === 'analysis') refreshFileList();
             }
           }
-
           const confSlider = document.getElementById('confSlider');
           const iouSlider = document.getElementById('iouSlider');
           const confValue = document.getElementById('confValue');
           const iouValue = document.getElementById('iouValue');
-
           function updateConfig() {
             const obj_thresh = parseFloat(confSlider.value);
             const nms_thresh = parseFloat(iouSlider.value);
             confValue.innerText = obj_thresh.toFixed(2);
             iouValue.innerText = nms_thresh.toFixed(2);
+            fetch('/api/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ obj_thresh, nms_thresh }) });
+          }
+          confSlider.oninput = updateConfig;
+          iouSlider.oninput = updateConfig;
+          fetch('/api/config').then(res => res.json()).then(data => {
+            confSlider.value = data.obj_thresh; iouSlider.value = data.nms_thresh;
+            confValue.innerText = data.obj_thresh.toFixed(2); iouValue.innerText = data.nms_thresh.toFixed(2);
+          });
 
-            fetch('/api/config', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ obj_thresh, nms_thresh })
+          function clearCanvas() {
+            const canvas = document.getElementById('testCanvas');
+            canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
+          }
+
+          function runOfficialImage(filename) {
+            selectedDemo = filename;
+            document.getElementById('imageUpload').value = '';
+            const image = document.getElementById('testImage');
+            image.onload = () => runImageTest();
+            image.src = '/api/demo/' + filename;
+            clearCanvas();
+          }
+
+          function selectTestImage() {
+            const file = document.getElementById('imageUpload').files[0];
+            selectedDemo = null;
+            if (!file) return;
+            const image = document.getElementById('testImage');
+            image.onload = clearCanvas;
+            image.src = URL.createObjectURL(file);
+          }
+
+          function drawPredictions(data) {
+            const image = document.getElementById('testImage');
+            const canvas = document.getElementById('testCanvas');
+            canvas.width = data.image.width;
+            canvas.height = data.image.height;
+            const ctx = canvas.getContext('2d');
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            ctx.strokeStyle = '#00e676';
+            ctx.fillStyle = '#00e676';
+            ctx.lineWidth = Math.max(2, canvas.width / 400);
+            ctx.font = Math.max(14, canvas.width / 50) + 'px sans-serif';
+            data.predictions.forEach(prediction => {
+              const [x1, y1, x2, y2] = prediction.box;
+              ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+              ctx.fillText('face ' + prediction.confidence.toFixed(2), x1, Math.max(18, y1 - 5));
             });
           }
 
-          confSlider.oninput = updateConfig;
-          iouSlider.oninput = updateConfig;
-
-          fetch('/api/config').then(res => res.json()).then(data => {
-            confSlider.value = data.obj_thresh;
-            iouSlider.value = data.nms_thresh;
-            confValue.innerText = data.obj_thresh.toFixed(2);
-            iouValue.innerText = data.nms_thresh.toFixed(2);
-          });
-
+          async function runImageTest() {
+            const file = document.getElementById('imageUpload').files[0];
+            if (!file && !selectedDemo) return alert('Choose an official sample or upload an image');
+            const formData = new FormData();
+            if (file) formData.append('file', file); else formData.append('demo', selectedDemo);
+            formData.append('conf', confSlider.value);
+            formData.append('iou', iouSlider.value);
+            const button = document.getElementById('detectButton');
+            const result = document.getElementById('testResult');
+            button.disabled = true; button.innerText = 'Detecting...';
+            result.style.display = 'block'; result.innerText = 'Running Hailo inference...';
+            try {
+              const response = await fetch('/api/models/lightface_slim/predict', { method: 'POST', body: formData });
+              const data = await response.json();
+              if (!response.ok || !data.success) throw new Error(data.detail || data.message || 'Detection failed');
+              drawPredictions(data);
+              result.innerText = `${data.predictions.length} face(s) detected · confidence ≥ ${parseFloat(confSlider.value).toFixed(2)} · NMS ${parseFloat(iouSlider.value).toFixed(2)}`;
+            } catch (error) {
+              result.innerText = 'Detection failed: ' + error.message;
+            } finally {
+              button.disabled = false; button.innerText = 'Detect faces';
+            }
+          }
           async function uploadVideo() {
             const fileInput = document.getElementById('videoUpload');
             if (!fileInput.files[0]) return alert('Please select a file');
-
             const formData = new FormData();
             formData.append('file', fileInput.files[0]);
-
             const btn = event.currentTarget;
-            btn.disabled = true;
-            btn.innerText = 'Uploading...';
-
-            try {
-                await fetch('/api/video/upload', { method: 'POST', body: formData });
-                alert('Upload successful');
-                refreshFileList();
-            } catch (e) {
-                alert('Upload failed');
-            } finally {
-                btn.disabled = false;
-                btn.innerText = 'Upload';
-            }
+            btn.disabled = true; btn.innerText = 'Uploading...';
+            try { await fetch('/api/video/upload', { method: 'POST', body: formData }); alert('Upload successful'); refreshFileList(); }
+            catch (e) { alert('Upload failed'); }
+            finally { btn.disabled = false; btn.innerText = 'Upload'; }
           }
-
           async function refreshFileList() {
             const res = await fetch('/api/video/list');
             const data = await res.json();
             const tbody = document.getElementById('fileTableBody');
             tbody.innerHTML = '';
-
-            data.uploads.forEach(f => {
-                const tr = document.createElement('tr');
-                tr.innerHTML = `
-                    <td>${f} (Original)</td>
-                    <td><button class="btn" onclick="analyzeVideo('${f}')">Analyze</button></td>
-                `;
-                tbody.appendChild(tr);
-            });
-
-            data.outputs.forEach(f => {
-                const tr = document.createElement('tr');
-                tr.innerHTML = `
-                    <td>${f} (Analyzed)</td>
-                    <td><button class="btn" onclick="window.open('/api/video/download/${f}')">Download</button></td>
-                `;
-                tbody.appendChild(tr);
-            });
+            data.uploads.forEach(f => { const tr = document.createElement('tr'); tr.innerHTML = `<td>${f} (Original)</td><td><button class="btn" onclick="analyzeVideo('${f}')">Analyze</button></td>`; tbody.appendChild(tr); });
+            data.outputs.forEach(f => { const tr = document.createElement('tr'); tr.innerHTML = `<td>${f} (Analyzed)</td><td><button class="btn" onclick="window.open('/api/video/download/${f}')">Download</button></td>`; tbody.appendChild(tr); });
           }
-
           async function analyzeVideo(filename) {
-            const formData = new FormData();
-            formData.append('filename', filename);
+            const formData = new FormData(); formData.append('filename', filename);
             const res = await fetch('/api/video/analyze', { method: 'POST', body: formData });
             const data = await res.json();
-
-            if (data.status === 'started') {
-                startStatusPolling();
-            } else {
-                alert(data.message || 'Error starting analysis');
-            }
+            if (data.status === 'started') { startStatusPolling(); } else { alert(data.message || 'Error starting analysis'); }
           }
-
           let pollInterval;
           function startStatusPolling() {
             document.getElementById('processingArea').style.display = 'block';
             if (pollInterval) clearInterval(pollInterval);
-
             pollInterval = setInterval(async () => {
-                const res = await fetch('/api/video/status');
-                const data = await res.json();
-
-                document.getElementById('currentFileName').innerText = data.current_video;
-                document.getElementById('progressBar').style.width = data.progress + '%';
-                document.getElementById('progressText').innerText = data.progress + '%';
-                document.getElementById('errorText').innerText = data.error || '';
-
-                if (!data.is_processing && data.progress === 100) {
-                    clearInterval(pollInterval);
-                    alert('Analysis completed!');
-                    refreshFileList();
-                } else if (!data.is_processing && data.error) {
-                    clearInterval(pollInterval);
-                }
+              const res = await fetch('/api/video/status'); const data = await res.json();
+              document.getElementById('currentFileName').innerText = data.current_video;
+              document.getElementById('progressBar').style.width = data.progress + '%';
+              document.getElementById('progressText').innerText = data.progress + '%';
+              document.getElementById('errorText').innerText = data.error || '';
+              if (!data.is_processing && data.progress === 100) { clearInterval(pollInterval); alert('Analysis completed!'); refreshFileList(); }
+              else if (!data.is_processing && data.error) { clearInterval(pollInterval); }
             }, 1000);
           }
-
-          fetch('/api/video/status').then(res => res.json()).then(data => {
-            if (data.is_processing) startStatusPolling();
-          });
+          fetch('/api/video/status').then(res => res.json()).then(data => { if (data.is_processing) startStatusPolling(); });
+          runOfficialImage('lightface_group.jpg');
         </script>
       </body>
     </html>
@@ -764,112 +709,287 @@ def run_fastapi(host, port):
             print(f"Path: {route.path:35} | Methods: {route.methods}", flush=True)
     print("="*50 + "\n", flush=True)
     sys.stdout.flush()
-
     uvicorn.run(app, host=host, port=port, log_level="info", log_config=None)
 
-def _primary_output_tensor(hailo_output):
-    if isinstance(hailo_output, dict):
-        return next(iter(hailo_output.values()))
-    if isinstance(hailo_output, (list, tuple)):
-        return hailo_output[0]
-    return hailo_output
+
+# ---------------------------------------------------------------------------
+# LightFace Slim post-processing (SSD-style heads, CPU decode + NMS)
+#
+# Ported from hailo_model_zoo core/postprocessing (meta_arch "lightface",
+# base/lightface_slim_base.yaml -> base/widerface.yaml -> base/base.yaml).
+# The compiled HEF exposes 8 raw heads and no on-chip NMS (verified on the
+# artifact: output_layer1..8, and the alls script only bakes in the
+# normalization):
+#   stride 8  (30x40): bbox 12ch (3 anchors x 4 deltas) / conf 6ch (3 x bg+face)
+#   stride 16 (15x20): bbox  8ch (2 anchors)            / conf 4ch
+#   stride 32 ( 8x10): bbox  8ch (2 anchors)            / conf 4ch
+#   stride 64 ( 4x5):  bbox 12ch (3 anchors)            / conf 6ch
+# steps and min_sizes come from base/lightface_slim_base.yaml:
+#   steps 8/16/32/64, min_sizes [10,16,24] [32,48] [64,96] [128,192,256]
+#   -> 4,420 anchors.
+# Pipeline: anchors -> SSD decode (variances 10/5) -> softmax over the two
+# confidence channels -> threshold -> greedy NMS (single "face" class).
+#
+# Preprocessing: the HEF bakes normalize_in_net (mean 127 / std 128). The
+# Model Zoo `face_ssd` preprocessor directly resizes RGB input to 320x240;
+# the upstream ONNX demo also converts OpenCV BGR to RGB before inference.
+# ---------------------------------------------------------------------------
+
+from itertools import product as _product
+
+LIGHTFACE_ANCHORS = {
+    "steps": (8, 16, 32, 64),
+    "min_sizes": (
+        (10, 16, 24),
+        (32, 48),
+        (64, 96),
+        (128, 192, 256),
+    ),
+}
+
+_LIGHTFACE_SCORE_THRES = 0.5   # live preview cut when the slider is 0
+_LIGHTFACE_NMS_THRES = 0.3     # base/lightface_slim_base.yaml
+
+_anchors_cache = None
+_LIGHTFACE_LOGGED = False
+
+
+def _extract_anchors(min_sizes, steps):
+    """Anchors in normalized center-size (cx, cy, w, h) - port of
+    FaceDetectionPostProc.extract_anchors. Feature maps are ceil(dim/step);
+    each cell holds one anchor per min_size."""
+    img_h, img_w = IMG_SIZE[1], IMG_SIZE[0]
+    anchors = []
+    for idx, step in enumerate(steps):
+        fh = int(np.ceil(img_h / step))
+        fw = int(np.ceil(img_w / step))
+        for i, j in _product(range(fh), range(fw)):
+            for min_size in min_sizes[idx]:
+                s_kx = min_size / img_w
+                s_ky = min_size / img_h
+                cx = (j + 0.5) / fw
+                cy = (i + 0.5) / fh
+                anchors.append([cx, cy, s_kx, s_ky])
+    return np.clip(np.array(anchors, dtype=np.float32), 0.0, 1.0)
+
+
+def _get_anchors():
+    global _anchors_cache
+    if _anchors_cache is None:
+        _anchors_cache = _extract_anchors(
+            LIGHTFACE_ANCHORS["min_sizes"], LIGHTFACE_ANCHORS["steps"])
+    return _anchors_cache
+
+
+def _head_layout(input_h, input_w):
+    """Expected feature map -> (bbox channels, conf channels). The same channel
+    count appears at two different scales, so the classification is derived
+    from the declared anchor set instead of guessing from channels alone."""
+    layout = {}
+    for step, min_sizes in zip(LIGHTFACE_ANCHORS["steps"],
+                               LIGHTFACE_ANCHORS["min_sizes"]):
+        fh = int(np.ceil(input_h / step))
+        fw = int(np.ceil(input_w / step))
+        layout[(fh, fw)] = (4 * len(min_sizes), 2 * len(min_sizes))
+    return layout
+
+
+def _decode_boxes(box_deltas, anchors):
+    """SSD decode with variances (10, 5) -> xyxy normalized. Port of
+    FaceDetectionPostProc._decode_boxes."""
+    scale_xy, scale_wh = _SCALE_FACTORS
+    cx = anchors[:, 0] + box_deltas[:, 0] / scale_xy * anchors[:, 2]
+    cy = anchors[:, 1] + box_deltas[:, 1] / scale_xy * anchors[:, 3]
+    w = anchors[:, 2] * np.exp(box_deltas[:, 2] / scale_wh)
+    h = anchors[:, 3] * np.exp(box_deltas[:, 3] / scale_wh)
+    x1 = cx - w / 2
+    y1 = cy - h / 2
+    return np.stack([x1, y1, x1 + w, y1 + h], axis=1)
+
+
+def _softmax(x):
+    e = np.exp(x - np.max(x, axis=-1, keepdims=True))
+    return e / np.sum(e, axis=-1, keepdims=True)
+
+
+def _nms(boxes, scores, iou_thresh, max_det=200):
+    """Plain greedy NMS on xyxy boxes (single face class)."""
+    x1, y1, x2, y2 = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
+    areas = np.maximum(x2 - x1, 0) * np.maximum(y2 - y1, 0)
+    order = np.argsort(scores)[::-1][:max_det]
+    keep = []
+    while order.size > 0:
+        i = order[0]
+        keep.append(i)
+        if order.size == 1:
+            break
+        rest = order[1:]
+        xx1 = np.maximum(x1[i], x1[rest])
+        yy1 = np.maximum(y1[i], y1[rest])
+        xx2 = np.minimum(x2[i], x2[rest])
+        yy2 = np.minimum(y2[i], y2[rest])
+        inter = np.maximum(xx2 - xx1, 0) * np.maximum(yy2 - yy1, 0)
+        iou = inter / (areas[i] + areas[rest] - inter + 1e-9)
+        order = rest[iou <= iou_thresh]
+    return np.array(keep, dtype=np.int64)
+
 
 def post_process_hailo(hailo_output, obj_thresh, nms_thresh, input_h, input_w):
-    """Extract face bounding boxes from detection output."""
-    global _SEG_OUTPUT_LOGGED
+    """Full LightFace Slim decode. Returns (boxes, scores):
+      boxes  (N, 4) xyxy in input-pixel space
+      scores (N,)   softmaxed face confidence (background sliced off)
+    obj_thresh / nms_thresh of 0 fall back to the preview defaults.
+    """
+    global _LIGHTFACE_LOGGED
     if hailo_output is None:
         return None, None
-    detections = np.asarray(_primary_output_tensor(hailo_output))
-    if detections.ndim == 3:
-        detections = detections[0]
-    boxes = detections[:, :4]
-    confs = detections[:, 4]
-    if not _SEG_OUTPUT_LOGGED:
-        print(f"[LightFace] detected {len(boxes)} faces", flush=True)
-        _SEG_OUTPUT_LOGGED = True
-    return boxes, confs
+    if isinstance(hailo_output, dict):
+        named = list(hailo_output.items())
+    elif isinstance(hailo_output, (list, tuple)):
+        named = [(str(i), t) for i, t in enumerate(hailo_output)]
+    else:
+        named = [("output", hailo_output)]
 
-
-# def draw(image, boxes, scores, classes):
-#     for box, score, cl in zip(boxes, scores, classes):
-#         top, left, right, bottom = [int(_b) for _b in box]
-#         cv2.rectangle(image, (top, left), (right, bottom), (255, 0, 0), 2)
-#         cv2.putText(image, '{0} {1:.2f}'.format(CLASSES[cl], score),
-#                         (top, left - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
-def draw_boxes(image, boxes, confs, lb_info=None):
-    if boxes is None:
-        return
-    h, w = image.shape[:2]
-    for i, box in enumerate(boxes):
-        if confs[i] < 0.5:
+    layout = _head_layout(input_h, input_w)
+    boxes_raw, confs_raw, shapes = [], [], []
+    for name, tensor in named:
+        shapes.append(f"{name}{tuple(np.asarray(tensor).shape)}")
+        arr = np.asarray(tensor)
+        if arr.ndim == 4:
+            arr = arr[0]
+        if arr.ndim != 3:
             continue
-        x1, y1, x2, y2 = box.astype(int)
+        fh, fw, c = arr.shape
+        want = layout.get((fh, fw))
+        if not want:
+            continue
+        if c == want[0]:
+            boxes_raw.append(arr)
+        elif c == want[1]:
+            confs_raw.append(arr)
+
+    if not _LIGHTFACE_LOGGED:
+        # First-inference vstream/range logging, kept only while the layout was
+        # being validated on device. Uncomment to diagnose a new HEF:
+        # print("[LightFace] vstreams: " + "; ".join(shapes), flush=True)
+        # print(f"[LightFace] bbox_range={[_rng(b) for b in boxes_raw]} "
+        #       f"conf_range={[_rng(c) for c in confs_raw]}", flush=True)
+        _LIGHTFACE_LOGGED = True
+
+    if len(boxes_raw) != len(layout) or len(confs_raw) != len(layout):
+        print(f"[LightFace] unexpected output layout: {shapes}", flush=True)
+        return None, None
+
+    # Spatial order must match the anchor generation order (stride 8 first).
+    def spatial_key(arr):
+        return arr.shape[0] * arr.shape[1]
+    boxes_raw.sort(key=spatial_key, reverse=True)
+    confs_raw.sort(key=spatial_key, reverse=True)
+
+    loc = np.concatenate([b.reshape(-1, 4) for b in boxes_raw], axis=0)
+    conf = np.concatenate([c.reshape(-1, 2) for c in confs_raw], axis=0)
+    anchors = _get_anchors()
+    if not (loc.shape[0] == conf.shape[0] == anchors.shape[0]):
+        print(f"[LightFace] anchor mismatch: loc {loc.shape} conf {conf.shape} "
+              f"anchors {anchors.shape}", flush=True)
+        return None, None
+
+    scores = _softmax(conf)[:, 1]          # face class (slice off background)
+    thres = obj_thresh if obj_thresh and obj_thresh > 0 else _LIGHTFACE_SCORE_THRES
+    keep = scores > thres
+    if not np.any(keep):
+        return None, None
+
+    boxes = _decode_boxes(loc[keep], anchors[keep])
+    kept_scores = scores[keep]
+
+    # Drop degenerate boxes before NMS.
+    valid = (boxes[:, 2] > boxes[:, 0]) & (boxes[:, 3] > boxes[:, 1])
+    if not np.any(valid):
+        return None, None
+    boxes, kept_scores = boxes[valid], kept_scores[valid]
+
+    iou = nms_thresh if nms_thresh and nms_thresh > 0 else _LIGHTFACE_NMS_THRES
+    order = _nms(boxes, kept_scores, iou)
+    boxes, kept_scores = boxes[order], kept_scores[order]
+
+    # Normalized -> input-pixel space, clipped to the input frame.
+    boxes = boxes.copy()
+    boxes[:, [0, 2]] = np.clip(boxes[:, [0, 2]] * input_w, 0, input_w)
+    boxes[:, [1, 3]] = np.clip(boxes[:, [1, 3]] * input_h, 0, input_h)
+    return boxes.astype(np.float32), kept_scores.astype(np.float32)
+
+
+def restore_boxes(boxes, scale_info):
+    """Map xyxy boxes from the directly resized 320x240 input to the source."""
+    if boxes is None or len(boxes) == 0:
+        return boxes
+    scale_x, scale_y = scale_info
+    out = boxes.copy().astype(np.float32)
+    out[:, [0, 2]] *= scale_x
+    out[:, [1, 3]] *= scale_y
+    return out
+
+
+def draw_boxes(image, boxes, scores, lb_info=None, score_thresh=_LIGHTFACE_SCORE_THRES):
+    """Draw face boxes (already mapped to frame pixels) + confidence labels."""
+    if boxes is None or len(boxes) == 0:
+        return
+    for i, box in enumerate(boxes):
+        if scores[i] < score_thresh:
+            continue
+        x1, y1, x2, y2 = [int(v) for v in box]
         cv2.rectangle(image, (x1, y1), (x2, y2), (0, 255, 0), 2)
-        cv2.putText(image, f"{confs[i]:.2f}", (x1, y1-5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0,255,0), 1)
+        cv2.putText(image, f"face {float(scores[i]):.2f}", (x1, max(20, y1 - 5)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
 
 def preprocess_frame(frame, co_helper):
-    """Letterbox + BGR to RGB. Returns (img, lb_info) where lb_info captures the
-    exact ratio + padding used for this frame so the mask can be un-letterboxed
-    independent of any shared co_helper state (the helper appends to its own
-    list across threads, so relying on its last entry is racy)."""
-    if getattr(co_helper, "letter_box_info_list", None) is not None:
-        co_helper.letter_box_info_list.clear()
-    img, ratio, (dw, dh) = co_helper.letter_box(
-        im=frame.copy(),
-        new_shape=(IMG_SIZE[1], IMG_SIZE[0]),
-        pad_color=(0, 0, 0),
-        info_need=True,
-    )
-    img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-    return img, (ratio, dw, dh)
+    """Match Model Zoo `face_ssd`: direct resize to 320x240 and RGB input.
+
+    The HEF performs mean 127 / std 128 normalization in-net. Scale factors
+    are returned so decoded input-pixel boxes map back to the source image.
+    """
+    ih, iw = IMG_SIZE[1], IMG_SIZE[0]
+    fh, fw = frame.shape[:2]
+    resized = cv2.resize(frame, (iw, ih), interpolation=cv2.INTER_LINEAR)
+    rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+    return rgb, (fw / iw, fh / ih)
+
 
 def inference_loop(cap, model, co_helper, is_video_file, target_fps):
-    """Capture + preprocess + Hailo inference + draw on full-res frame.
-    Pushes annotated frames into frame_buffer; the encode thread takes over from there.
-
-    `target_fps` caps the loop rate so the preview path doesn't starve other
-    Hailo/CPU consumers (notably VideoAnalyzer). Hailo can run 100+ fps but
-    no human needs a 100 fps preview, and the leftover budget keeps offline
-    video analysis healthy. Pass 0 to disable the cap.
-
-    When VideoAnalyzer is running, the loop drops to 1 fps automatically; a frozen preview is fine for a few seconds, and the freed CPU/Hailo
-    cycles roughly halve the analyze wall time."""
     fps_counter = 0
     target_period = 1.0 / target_fps if target_fps > 0 else 0
     next_time = time.time()
     try:
         while not stop_event.is_set():
-            # Yield to VideoAnalyzer when it's running.
             if video_analyzer.is_processing:
                 time.sleep(1.0)
                 next_time = time.time()
                 continue
-
             ret, frame = cap.read()
             if not ret:
                 if is_video_file:
                     cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                     continue
                 break
-
             processed_img, lb_info = preprocess_frame(frame, co_helper)
             start_time = time.time()
             outputs = model.run(processed_img)
             inference_time = time.time() - start_time
-
             if outputs is not None:
-                # obj, nms = det_config.get()
-                boxes, confs = post_process_hailo(outputs, 0, 0, IMG_SIZE[1], IMG_SIZE[0])
-                if boxes is not None:
-                    draw_boxes(frame, boxes, confs, lb_info)
-
+                obj, nms = det_config.get()
+                boxes, scores = post_process_hailo(outputs, obj, nms, IMG_SIZE[1], IMG_SIZE[0])
+                if boxes is not None and len(boxes) > 0:
+                    real_boxes = restore_boxes(boxes, lb_info)
+                    h, w = frame.shape[:2]
+                    real_boxes[:, [0, 2]] = np.clip(real_boxes[:, [0, 2]], 0, w - 1)
+                    real_boxes[:, [1, 3]] = np.clip(real_boxes[:, [1, 3]], 0, h - 1)
+                    draw_boxes(frame, real_boxes, scores, score_thresh=obj)
             inf_fps = 1.0 / inference_time if inference_time > 0 else 0
             fps_counter = 0.9 * fps_counter + 0.1 * inf_fps if fps_counter > 0 else inf_fps
             cv2.putText(frame, f'Hailo FPS: {fps_counter:.1f}', (20, 40),
                         cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
-
             frame_buffer.push_annotated(frame)
-
             if target_period > 0:
                 now = time.time()
                 next_time += target_period
@@ -883,8 +1003,6 @@ def inference_loop(cap, model, co_helper, is_video_file, target_fps):
 
 
 def encode_loop(preview_w, preview_h, jpeg_quality):
-    """Take the latest annotated frame, resize for preview, JPEG-encode, publish.
-    Runs at its own pace so a slow encode never back-pressures inference."""
     last_v = -1
     while not stop_event.is_set():
         frame, last_v = frame_buffer.wait_annotated(last_v, timeout=1.0)
@@ -901,9 +1019,9 @@ def encode_loop(preview_w, preview_h, jpeg_quality):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='LightFace Slim face detection on CM5 + Hailo-10H (Web Preview Mode)')
+    parser = argparse.ArgumentParser(description='LightFace Slim on CM5 + Hailo-10H (Web Preview Mode)')
     parser.add_argument('--model_path', type=str, required=True, help='Path to .hef model (Hailo Executable Format)')
-    parser.add_argument('--camera_id', type=int, default=0, help='Camera device ID (default: 0 for /dev/video0). Use -1 to disable camera and run web-only mode.')
+    parser.add_argument('--camera_id', type=int, default=0, help='Camera device ID (default: 0). Use -1 to disable camera and run web-only mode.')
     parser.add_argument('--video_path', type=str, help='Path to video file (overrides camera_id)')
     parser.add_argument('--class_path', type=str, help='Path to class_config.txt file for dynamic category loading')
     parser.add_argument('--host', type=str, default='0.0.0.0', help='Web server host')
@@ -925,9 +1043,6 @@ def main():
 
     global _global_model, _global_co_helper, IMG_SIZE
     model = HailoInfer(args.model_path)
-    # Pull the real (H, W) out of the .hef so any segmentation model (513, 640,
-    # 1024, non-square, etc.) works without editing constants. Stored as (W, H)
-    # to match the rest of the file.
     IMG_SIZE = (model.input_w, model.input_h)
     print(f"Model input size: {model.input_w}x{model.input_h}", flush=True)
     co_helper = COCO_test_helper(enable_letter_box=True)
@@ -960,9 +1075,6 @@ def main():
     else:
         cap = cv2.VideoCapture(args.camera_id)
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        # Ask the camera to deliver MJPG so USB bandwidth isn't wasted on raw
-        # YUYV. Most modern USB webcams do MJPG natively; if not, V4L2 quietly
-        # falls back to YUYV and we just lose this win 鈥?no error.
         cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.cam_width)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.cam_height)
@@ -1001,4 +1113,3 @@ def main():
 
 if __name__ == '__main__':
     main()
-
