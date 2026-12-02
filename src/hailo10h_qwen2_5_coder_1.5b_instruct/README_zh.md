@@ -138,7 +138,16 @@ curl -sS http://127.0.0.1:8000/api/chat \
 python3 test_chat.py --prompt "写一个 Python 函数，返回两个数之和。" --tokens 64
 ```
 
-准备镜像时 H10 板子暂时不可达，因此实测数据待补。Hailo 官方 v5.1.1 表给出的参考值是加载 7.60 秒、TTFT 0.32 秒、8.15 tokens/s。验证状态见 `TEST_REPORT.md`。
+H10 板子实测：
+
+- 原生首次请求：64 tokens，设备耗时 8.09 秒；包含模型加载的总耗时 20.83 秒
+- 原生第二次请求：96 tokens，12.03 秒
+- 原生第三次请求：28 tokens，3.77 秒，正常结束
+- GHCR `serve` 首次请求：64 tokens，设备耗时 8.12 秒；包含模型加载的总耗时 17.87 秒
+- GHCR `serve` 第二次请求：64 tokens，设备耗时 8.11 秒；端到端 8.15 秒
+- Hailo 官方 v5.1.1 表：加载 7.60 秒，TTFT 0.32 秒，8.15 tokens/s
+
+详见 `TEST_REPORT.md`。
 
 ## 注意
 

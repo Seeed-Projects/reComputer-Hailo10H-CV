@@ -140,9 +140,16 @@ curl -sS http://127.0.0.1:8000/api/chat \
 python3 test_chat.py --prompt "Write a Python function that adds two numbers." --tokens 64
 ```
 
-The H10 board was unreachable while this image was prepared, so runtime numbers
-are pending. The official Hailo v5.1.1 table lists load 7.60 s, TTFT 0.32 s, and
-8.15 tokens/s. See `TEST_REPORT.md` for the validation status.
+Measured on the H10 board:
+
+- Native first request: 64 tokens, 8.09 s device time; 20.83 s wall time including model load
+- Native second request: 96 tokens, 12.03 s
+- Native third request: 28 tokens, 3.77 s, stopped normally
+- GHCR `serve` first request: 64 tokens, 8.12 s device time; 17.87 s wall time including model load
+- GHCR `serve` second request: 64 tokens, 8.11 s device time; 8.15 s wall time
+- Official Hailo v5.1.1 table: load 7.60 s, TTFT 0.32 s, 8.15 tokens/s
+
+See `TEST_REPORT.md` for details.
 
 ## Notes
 

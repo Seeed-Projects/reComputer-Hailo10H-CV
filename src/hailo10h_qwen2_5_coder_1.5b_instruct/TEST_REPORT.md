@@ -1,10 +1,10 @@
 # Qwen2.5-Coder-1.5B-Instruct - Hailo-10H Test Report
 
 **Test date:** 2026-12-02
-**Device:** raspberrypi @ 192.168.3.78 (planned)
-**Status:** Image implementation is complete. Runtime validation on the H10 board is pending because the board was unreachable while the image was prepared.
+**Device:** raspberrypi @ 192.168.3.78
+**Result:** Native Hailo-Ollama, GHCR interactive chat, and `serve` REST API all work on the Hailo-10H board.
 
-## Environment (planned)
+## Environment
 
 | Item | Value |
 |---|---|
@@ -27,37 +27,65 @@
 | Blob SHA256 | `88aa7633ebe3385452430ae19f2b459b5a00791cab035576a3262a41ec1350f5` |
 | Quantization | A8W4 (4-bit weights, 8-bit activations; Hailo-Ollama label Q4_0) |
 | Context length | 2048 |
-| Official load time | 7.60 s |
-| Official TTFT | 0.32 s |
-| Official throughput | 8.15 tokens/s |
 
-The official values are from the Hailo Model Zoo GenAI v5.1.1 table. They are
-not a substitute for on-device verification of this image.
+The model was pulled into the host store with `/api/pull`. The downloaded blob
+matches the size and SHA256 above.
 
-## Implementation
+## Native Hailo-Ollama
 
-- Hailo-Ollama manifest: `manifests/qwen2.5-coder/1.5b/manifest.json`
-- Default mode: interactive `chat`
-- REST API mode: `serve`
-- Docker image: `qwen2_5_coder_1.5b_instruct`
-- Base image: Debian bookworm slim with HailoRT 5.1.1
-- Model blob is mounted from the host store and is not baked into the image.
+The native server was started with `hailo-ollama` and queried on port 8000.
 
-## Pending validation
+| Request | Result |
+|---|---|
+| `/api/version` | `{"version":"0.5.1"}` |
+| `/api/tags` | `qwen2.5-coder:1.5b`, size `1,756,203,793` bytes |
+| Add-two-numbers prompt | 64 tokens, 8.09 s device time; 20.83 s wall time including model load |
+| Factorial prompt | 96 tokens, 12.03 s device time; 12.09 s wall time |
+| List vs tuple prompt | 28 tokens, 3.77 s device time; 3.83 s wall time; `done_reason: stop` |
 
-The following checks must be completed when the H10 board is reachable:
+The add-two-numbers and factorial requests returned valid Python code blocks.
+The 64- and 96-token responses stopped at `num_predict` (`done_reason: length`),
+which is expected.
 
-- [ ] `hailortcli fw-control identify` reports Hailo-10H and firmware 5.1.1
-- [ ] Pull `qwen2.5-coder:1.5b` into the mounted model store
-- [ ] Build the Docker image locally
-- [ ] Interactive chat returns a code answer
-- [ ] `serve` mode `/api/version`, `/api/tags`, and `/api/chat` work
-- [ ] Pull the GHCR image and repeat the chat and API checks
-- [ ] Record measured load time, TTFT, and end-to-end latency
+## GHCR Image
+
+Image: `ghcr.io/seeed-projects/recomputer-hailo10h-cv/qwen2_5_coder_1.5b_instruct:latest`
+About 225 MB.
+
+The image was pulled from GHCR by tag and run with the host model store mounted.
+The 1.64GB HEF remains in the host store and is not baked into the image.
+
+### Interactive chat
+
+The image defaults to interactive chat. The add-two-numbers prompt returned a
+valid Python function, and `/exit` stopped the container normally.
+
+### Serve mode
+
+```bash
+docker run -d \
+  --name hailo-ollama-qwen25-coder \
+  --privileged --net=host \
+  --device /dev/hailo0:/dev/hailo0 \
+  -v /usr/share/hailo-ollama/models/blob:/usr/share/hailo-ollama/models/blob \
+  ghcr.io/seeed-projects/recomputer-hailo10h-cv/qwen2_5_coder_1.5b_instruct:latest serve
+```
+
+Verified:
+
+- `/api/version` returns Hailo-Ollama `0.5.1`.
+- `/api/tags` shows `qwen2.5-coder:1.5b` with size `1,756,203,793` bytes.
+- First 64-token request: 8.12 s device time; 17.87 s wall time including model load.
+- Second 64-token request: 8.11 s device time; 8.15 s wall time.
+- The container was removed after the test, and the native service was stopped.
+
+## CI
+
+GitHub Actions run `46786535768` built the image successfully from commit
+`8fe78c5`. The GHCR image above was pulled and tested on the board.
 
 ## Notes
 
-- Do not commit the 1.64GB HEF or bake it into the Docker image.
 - Native `hailo-ollama` must be stopped before starting the container because both use port 8000.
+- The 1.64GB HEF remains in the mounted host model store.
 - Do not run another LLM/VLM on the same H10 at the same time.
-- The service has no authentication or TLS; keep port 8000 on a trusted network.
