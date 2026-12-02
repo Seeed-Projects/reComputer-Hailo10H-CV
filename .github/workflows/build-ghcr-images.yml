@@ -105,6 +105,7 @@ on:
           - deepseek_r1_1.5b
           - qwen2_1.5b_instruct
           - qwen2_5_1.5b_instruct
+          - qwen2_5_coder_1.5b_instruct
 
 permissions:
   contents: read
@@ -387,6 +388,9 @@ jobs:
           - model: qwen2_5_1.5b_instruct
             image: qwen2_5_1.5b_instruct
             description: Qwen2.5-1.5B-Instruct Hailo-Ollama LLM
+          - model: qwen2_5_coder_1.5b_instruct
+            image: qwen2_5_coder_1.5b_instruct
+            description: Qwen2.5-Coder-1.5B-Instruct Hailo-Ollama LLM
 
     steps:
       - name: Checkout
