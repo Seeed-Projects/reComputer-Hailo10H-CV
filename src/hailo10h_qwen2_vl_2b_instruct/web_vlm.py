@@ -3,7 +3,9 @@
 
 import argparse
 import io
+import socket
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from threading import Lock
 
@@ -20,8 +22,34 @@ MODEL_SLUG = "qwen2_vl_2b_instruct"
 IMAGE_SIZE = (336, 336)
 DEFAULT_PROMPT = "Describe this image in one detail-rich paragraph."
 
-app = FastAPI(title=f"{MODEL_NAME} on Hailo-10H")
+def access_host() -> str:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("8.8.8.8", 80))
+        return sock.getsockname()[0]
+    except OSError:
+        try:
+            return socket.gethostbyname(socket.gethostname())
+        except OSError:
+            return "127.0.0.1"
+    finally:
+        sock.close()
+
+
+@asynccontextmanager
+async def lifespan(application: FastAPI):
+    application.state.engine = create_engine(application.state.hef_path)
+    application.state.engine.load()
+    print(f"Open http://{access_host()}:{application.state.port}/ in a browser", flush=True)
+    try:
+        yield
+    finally:
+        application.state.engine.close()
+
+
+app = FastAPI(title=f"{MODEL_NAME} on Hailo-10H", lifespan=lifespan)
 app.state.hef_path = "model/qwen2-vl-2b-instruct.hef"
+app.state.port = 8000
 
 HTML_PAGE = f"""<!doctype html>
 <html lang="en">
@@ -233,17 +261,6 @@ async def predict(
     }
 
 
-@app.on_event("startup")
-def startup() -> None:
-    app.state.engine = create_engine(app.state.hef_path)
-    app.state.engine.load()
-
-
-@app.on_event("shutdown")
-def shutdown() -> None:
-    app.state.engine.close()
-
-
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=f"{MODEL_NAME} on Hailo-10H")
     parser.add_argument("--hef-path", default="model/qwen2-vl-2b-instruct.hef")
@@ -255,4 +272,5 @@ def parse_args() -> argparse.Namespace:
 if __name__ == "__main__":
     args = parse_args()
     app.state.hef_path = args.hef_path
+    app.state.port = args.port
     uvicorn.run(app, host=args.host, port=args.port)
