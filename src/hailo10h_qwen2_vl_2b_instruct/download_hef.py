@@ -19,7 +19,9 @@ def download(url: str, path: str, expected: int) -> None:
     while have < expected:
         attempt += 1
         before = have
-        headers = {"Range": f"bytes={have}-"} if have else {}
+        headers = {"User-Agent": "curl/8.14.1", "Accept": "*/*"}
+        if have:
+            headers["Range"] = f"bytes={have}-"
         request = urllib.request.Request(url, headers=headers)
         try:
             with urllib.request.urlopen(request, timeout=60) as response:
