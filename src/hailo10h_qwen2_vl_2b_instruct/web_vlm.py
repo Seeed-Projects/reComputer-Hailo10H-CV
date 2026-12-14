@@ -65,8 +65,15 @@ HTML_PAGE = f"""<!doctype html>
     .meta {{ color: #52606d; margin: 0 0 20px; }}
     .card {{ background: #fff; border: 1px solid #d9e2ec; border-radius: 12px; padding: 20px; }}
     label {{ display: block; font-weight: 600; margin: 14px 0 6px; }}
-    input[type=file], textarea, input[type=number] {{ width: 100%; box-sizing: border-box; }}
-    textarea {{ min-height: 90px; padding: 8px; }}
+    textarea, input[type=number] {{ box-sizing: border-box; }}
+    .file-row {{ display: flex; align-items: center; gap: 12px; }}
+    .file-input {{ position: absolute; width: 1px; height: 1px; opacity: 0; overflow: hidden; }}
+    label.file-button {{ display: inline-block; margin: 0; padding: 8px 16px;
+                         border: 1px solid #9fb3c8; border-radius: 8px; background: #fff;
+                         color: #0b7285; font-weight: 600; cursor: pointer; }}
+    .file-input:focus-visible + .file-button {{ outline: 2px solid #0b7285; outline-offset: 2px; }}
+    #file-name {{ color: #52606d; font-size: 0.95rem; }}
+    textarea {{ min-height: 90px; padding: 8px; width: 100%; overflow: auto; }}
     input[type=number] {{ padding: 6px; width: 120px; }}
     button {{ margin-top: 16px; padding: 10px 22px; border: 0; border-radius: 8px;
               background: #0b7285; color: #fff; font-size: 1rem; cursor: pointer; }}
@@ -83,7 +90,11 @@ HTML_PAGE = f"""<!doctype html>
   <div class="card">
     <form id="form">
       <label for="image">Image</label>
-      <input id="image" name="image" type="file" accept="image/*" required>
+      <div class="file-row">
+        <input id="image" name="image" type="file" accept="image/*" required class="file-input">
+        <label for="image" class="file-button">Choose file</label>
+        <span id="file-name">No file chosen</span>
+      </div>
       <img id="preview" alt="Selected image preview">
       <label for="prompt">Question</label>
       <textarea id="prompt" name="prompt">{DEFAULT_PROMPT}</textarea>
@@ -98,11 +109,18 @@ HTML_PAGE = f"""<!doctype html>
 const form = document.getElementById('form');
 const imageInput = document.getElementById('image');
 const preview = document.getElementById('preview');
+const fileName = document.getElementById('file-name');
 const answer = document.getElementById('answer');
 const button = document.getElementById('submit');
 imageInput.addEventListener('change', () => {{
   const file = imageInput.files[0];
-  if (!file) return;
+  if (!file) {{
+    fileName.textContent = 'No file chosen';
+    preview.removeAttribute('src');
+    preview.style.display = 'none';
+    return;
+  }}
+  fileName.textContent = file.name;
   preview.src = URL.createObjectURL(file);
   preview.style.display = 'block';
 }});
