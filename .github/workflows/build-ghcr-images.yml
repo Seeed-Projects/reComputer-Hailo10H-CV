@@ -57,6 +57,7 @@ on:
           - yolov5n_seg
           - yolov5s_seg
           - yolov5m_seg
+          - yolov8n
           - yolov8n_seg
           - yolov8s_seg
           - yolov8m_seg
@@ -245,6 +246,9 @@ jobs:
           - model: yolov5m_seg
             image: yolov5m_seg
             description: YOLOv5m-seg instance segmentation
+          - model: yolov8n
+            image: yolov8n
+            description: YOLOv8n COCO object detection
           - model: yolov8n_seg
             image: yolov8n_seg
             description: YOLOv8n-seg instance segmentation
