@@ -44,8 +44,19 @@ verifies the scaled box `[128, 64, 320, 256]`, class 0, and score 0.9.
 
 ## GitHub CI
 
-Pending: the image build is triggered after the module and workflow changes are
-pushed to GitHub.
+The module and workflow changes were pushed to GitHub `main` in commit
+`a7f198a`. GitHub Actions run `50963082925` built and pushed the image
+successfully.
+
+| Item | Value |
+|------|-------|
+| Image | `ghcr.io/seeed-projects/recomputer-hailo10h-cv/yolov8n:latest` |
+| Digest | `sha256:0327cdf9691b32a98900a0fdee8e47d1d737448593a721f96e23a0229fd503c0` |
+| Job | `Build yolov8n`, 2m41s |
+
+The CI build validates the Dockerfile, Python dependencies and HailoRT wheel
+installation. It does not run inference because GitHub runners have no H10
+device or `/dev/hailo0`.
 
 ## Real-board validation
 
