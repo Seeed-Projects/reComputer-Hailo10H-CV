@@ -69,7 +69,7 @@ board before the module is treated as release-ready:
 4. `/api/models/yolov8/predict` returns `success: true` and non-empty
    predictions for an image with visible COCO objects.
 5. MJPEG preview runs without frame-buffer deadlock.
-6. Measured end-to-end FPS is recorded; do not reuse the model-only 378 FPS as
+6. Measured end-to-end FPS is recorded; do not reuse the model-only 375 FPS as
    an application rate.
 
 ## Not performed

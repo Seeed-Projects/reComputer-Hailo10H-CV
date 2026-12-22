@@ -14,7 +14,7 @@ YOLOv8n (3.2M parameters) object detection on the Hailo-10H accelerator.
 | Parameters | 3.2M |
 | Operations | 8.74G |
 | Hardware mAP | 36.4 (Hailo-10H, Hailo Model Zoo) |
-| FPS | 378 (batch 1), 367 (batch 8), model-only |
+| FPS | 375 (batch 1), 370 (batch 8), model-only |
 | License | AGPL-3.0 (Ultralytics) |
 
 The HEF includes NMS. The host does not run a second NMS pass; it filters by

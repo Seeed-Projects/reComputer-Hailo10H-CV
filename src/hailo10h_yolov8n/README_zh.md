@@ -14,7 +14,7 @@ YOLOv8n（3.2M 参数）在 Hailo-10H 上的目标检测模块。
 | 参数量 | 3.2M |
 | 运算量 | 8.74G |
 | 硬件 mAP | 36.4（Hailo-10H，Hailo Model Zoo） |
-| FPS | 378（batch 1）、367（batch 8），仅模型推理 |
+| FPS | 375（batch 1）、370（batch 8），仅模型推理 |
 | 许可证 | AGPL-3.0（Ultralytics） |
 
 HEF 已包含 NMS，主机侧不再执行第二次 NMS；主机只做置信度过滤、把框缩放
