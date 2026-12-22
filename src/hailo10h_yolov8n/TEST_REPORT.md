@@ -52,7 +52,7 @@ successfully.
 |------|-------|
 | Image | `ghcr.io/seeed-projects/recomputer-hailo10h-cv/yolov8n:latest` |
 | Digest | `sha256:0327cdf9691b32a98900a0fdee8e47d1d737448593a721f96e23a0229fd503c0` |
-| Job | `Build yolov8n`, 2m41s |
+| Job | `Build yolov8n`, 3m54s |
 
 The CI build validates the Dockerfile, Python dependencies and HailoRT wheel
 installation. It does not run inference because GitHub runners have no H10
